@@ -1,0 +1,13 @@
+# cegatan-sync-custom.timer -- harian 05:00 WIB
+
+[Unit]
+Description=Cegatan sync blacklist custom (harian)
+
+[Timer]
+OnCalendar=*-*-* 05:00:00
+RandomizedDelaySec=300
+Persistent=true
+Unit=cegatan-sync-custom.service
+
+[Install]
+WantedBy=timers.target

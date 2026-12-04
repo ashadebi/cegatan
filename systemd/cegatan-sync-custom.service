@@ -1,0 +1,46 @@
+# cegatan-sync-custom.service -- sync blacklist custom (URL operator)
+#
+# Menjalankan sync-custom-blacklist.sh: baca daftar sumber dari
+# /etc/cegatan/custom-sources.json (ditulis dashboard), unduh + parse
+# tiap sumber aktif, tulis daftar domain ke lists/custom-domains.txt,
+# lalu panggil merge-blacklist.sh (SATU bl_isp.cdb efektif).
+# Timer pendamping: cegatan-sync-custom.timer (harian 05:00).
+# Exit 2 = DITAHAN pagar jumlah (bukan error) -> dianggap sukses.
+# Catatan: dashboard memanggil helper "sync-custom" (tanpa .sh) untuk
+# tombol unduh-per-sumber; install.sh membuat symlink itu ke
+# sync-custom-blacklist.sh (argumen nama sumber diabaikan script --
+# semua sumber aktif di-sync).
+
+[Unit]
+Description=Cegatan sync blacklist custom
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=1800
+User=root
+ExecStart=/opt/cegatan/scripts/sync-custom-blacklist.sh
+SuccessExitStatus=0 2
+StandardOutput=journal
+StandardError=journal
+# Hardening (H7). Service ini mengunduh URL yang diisi operator di
+# dashboard + parse sebagai root. User= tetap root (lihat catatan di
+# cegatan-sync-domains-isp.service soal CapabilityBoundingSet).
+#   ProtectSystem=strict + ReadWritePaths. Script ini menulis:
+#     /var/lib/cegatan (daftar custom, custom-ips/wildcards, state,
+#     sync-runs), /var/lib/dnsdist (bl_isp.cdb via merge-blacklist.sh
+#     yang dipanggil script ini), /var/log/cegatan (log),
+#     /var/lock/cegatan (flock). Hanya MEMBACA /etc/cegatan
+#     (custom-sources.json) dan /etc/dnsdist/whitelist.lua -- baca
+#     tetap jalan di bawah /etc read-only.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/cegatan /var/lib/dnsdist /var/log/cegatan /var/lock/cegatan
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

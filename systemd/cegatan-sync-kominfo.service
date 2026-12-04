@@ -1,0 +1,45 @@
+# cegatan-sync-kominfo.service -- sync blacklist dari slave Kominfo
+#
+# Menjalankan sync-kominfo-axfr.sh (mode ssh ke slave). Service ini
+# jalan DI APPLIANCE dan HANYA dipakai bila appliance bisa SSH langsung
+# ke slave Kominfo. Jalur UTAMA adalah relay di vsaas
+# (cegatan-relay-kominfo.service, dipasang install-relay.sh) -- JANGAN
+# aktifkan service ini bersamaan dengan relay: keduanya menulis daftar
+# Kominfo yang sama dan akan saling menimpa tanpa lock lintas mesin.
+# Timer pendamping: cegatan-sync-kominfo.timer (tiap 6 jam).
+# Exit 2 = DITAHAN pagar jumlah (bukan error) -> dianggap sukses.
+
+[Unit]
+Description=Cegatan sync blacklist slave Kominfo (AXFR via SSH)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=1800
+User=root
+ExecStart=/opt/cegatan/scripts/sync-kominfo-axfr.sh
+SuccessExitStatus=0 2
+StandardOutput=journal
+StandardError=journal
+# Hardening (H7). Service ini mem-parse zone AXFR ~10 juta record
+# sebagai root. User= tetap root (lihat catatan di
+# cegatan-sync-domains-isp.service soal CapabilityBoundingSet).
+#   ProtectSystem=strict + ReadWritePaths. Script ini menulis:
+#     /var/lib/cegatan (zone, daftar, status, serial, sync-runs),
+#     /var/lib/dnsdist (bl_isp.cdb via merge-blacklist.sh),
+#     /var/log/cegatan (log), /var/lock/cegatan (flock),
+#     /root/.ssh (known_hosts saat StrictHostKeyChecking=accept-new
+#     menerima host key baru -- butuh tulis).
+#   TANPA ProtectHome=yes: script SSH sebagai root memakai
+#     /root/.ssh/id_rsa (default) -- ProtectHome=yes membuat /root
+#     tidak bisa diakses dan SSH gagal.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/cegatan /var/lib/dnsdist /var/log/cegatan /var/lock/cegatan /root/.ssh
+PrivateTmp=yes
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

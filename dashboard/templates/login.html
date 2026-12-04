@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Masuk — CEGATAN</title>
+<link rel="stylesheet" href="/static/css/theme.css?v=3">
+<link rel="stylesheet" href="/static/css/app.css?v=3">
+</head>
+<body>
+<main class="login-page">
+  <div class="login-card">
+    <img class="login-logo" src="/static/logo.png?v=3" alt="Logo Cegatan" width="240" height="160">
+    <div class="login-name">CEGATAN</div>
+    <div class="login-tag">Dashboard appliance DNS filtering</div>
+    <div id="login-error" class="alert alert-err" style="display:none" role="alert"></div>
+    <form id="login-form" autocomplete="on">
+      <div class="field">
+        <label for="username">Nama pengguna</label>
+        <input type="text" id="username" name="username" required autofocus autocomplete="username" placeholder="nama pengguna">
+      </div>
+      <div class="field">
+        <label for="password">Kata sandi</label>
+        <input type="password" id="password" name="password" required autocomplete="current-password" placeholder="kata sandi">
+      </div>
+      <button class="btn btn-block" type="submit" id="login-btn">Masuk</button>
+    </form>
+    <p class="muted" style="margin-top:16px;font-size:12px">Hanya dari jaringan manajemen. Sesi berakhir otomatis bila tidak aktif selama 60 menit.</p>
+  </div>
+</main>
+<script src="/static/js/api.js?v=3"></script>
+<script src="/static/js/login.js?v=3"></script>
+</body>
+</html>

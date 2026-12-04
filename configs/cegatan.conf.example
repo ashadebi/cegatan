@@ -1,0 +1,237 @@
+# cegatan.conf.example -- contoh konfigurasi Cegatan (format INI)
+#
+# Salin ke /etc/cegatan/cegatan.conf (install.sh melakukannya bila file
+# belum ada) lalu isi nilai <...> sesuai mesin. JANGAN isi secret nyata
+# di repo -- hanya di /etc/cegatan/cegatan.conf pada appliance.
+#
+# PEMETAAN BAGIAN (nama bagian mengikuti kode yang membacanya):
+#   [server]      = dashboard ("dashboard" di blueprint)
+#   [paths]       = semua path file yang dipakai dashboard + script
+#   [general]     = direktori kerja script sync (lib/common.sh)
+#   [dnsdist]     = statistik dnsdist untuk dashboard
+#   [unbound]     = kontrol Unbound
+#   [bird]        = kontrol BIRD2
+#   [metrics]     = endpoint /metrics dashboard ("prometheus" di blueprint)
+#   [security]    = sesi login dashboard
+#   [rtbh]        = penggabungan RTBH (rtbh-merge.sh) + batas dashboard
+#   [kominfo]     = sync blacklist dari slave Kominfo
+#   [domains_isp] = sync file domains_isp Komdigi
+#   [custom]      = sync blacklist custom
+#   [relay]       = relay vsaas -> slave Kominfo (install-relay.sh)
+# Nilai yang tidak diisi memakai default kode (lihat dashboard/lib/db.py
+# dan scripts/lib/common.sh); bagian [relay] slave_host WAJIB diisi
+# bila sync-kominfo dijalankan dari mesin ini (relay maupun lokal).
+
+# ---------------------------------------------------------------- server
+# Dashboard web. listen = IP manajemen appliance (BUKAN 0.0.0.0);
+# dashboard hanya boleh diakses dari jaringan manajemen (blueprint).
+[server]
+listen = <IP-MANAJEMEN>
+port = 8080
+
+# ----------------------------------------------------------------- paths
+# Semua path file yang dipakai dashboard + script sync. Ubah hanya bila
+# layout instalasi berbeda dari bawaan install.sh.
+[paths]
+data_dir = /var/lib/cegatan
+dnsdist_acl = /etc/dnsdist/acl.conf
+whitelist = /etc/dnsdist/whitelist.lua
+rtbh_custom = /etc/bird/rtbh-sources/custom.conf
+rtbh_kominfo = /etc/bird/rtbh-sources/kominfo.conf
+rtbh_domains_isp = /etc/bird/rtbh-sources/domains-isp.conf
+rtbh_merged = /etc/bird/kominfo_blackhole.conf
+custom_sources = /etc/cegatan/custom-sources.json
+cdb_main = /var/lib/dnsdist/bl_isp.cdb
+# SATU file efektif: tidak ada lagi CDB custom terpisah. Semua domain
+# (Kominfo + custom) digabung merge-blacklist.sh ke cdb_main.
+# lists_dir: daftar domain per sumber (satu file per sumber) --
+# kominfo-domains.txt, custom-domains.txt -- yang digabung merge.
+# manifest: jejak audit merge (jumlah per sumber, dedup, sha256, waktu).
+lists_dir = /var/lib/cegatan/lists
+custom_domains = /var/lib/cegatan/lists/custom-domains.txt
+manifest = /var/lib/cegatan/lists/merge-manifest.json
+sync_runs_dir = /var/lib/cegatan/sync-runs
+backup_dir = /var/lib/cegatan/backups
+scripts_dir = /opt/cegatan/scripts
+
+# --------------------------------------------------------------- general
+# Direktori kerja script sync (dibaca scripts/lib/common.sh).
+[general]
+log_dir = /var/log/cegatan
+run_dir = /var/lib/cegatan/sync-runs
+work_dir = /var/lib/cegatan
+lock_dir = /var/lock/cegatan
+
+# --------------------------------------------------------------- dnsdist
+# Statistik dnsdist untuk dashboard (GET, header X-Api-Key).
+# Endpoint yang BENAR untuk dnsdist 1.8.3 (terverifikasi di sandbox):
+#   /api/v1/servers/localhost/statistics
+#   -> JSON LIST [{name, type, value}, ...], HTTP 200.
+# /jsonstat dan /api/servers KEDUANYA 404 di 1.8.3 -- JANGAN dipakai.
+# CATATAN: dashboard/lib/collectors.py saat ini mencoba /jsonstat lalu
+# /api/servers dan parser-nya (_normalize_dnsdist) mengharapkan objek
+# JSON (format /jsonstat lama) -- keduanya TIDAK jalan di 1.8.3. Subagent
+# dashboard harus menambah endpoint /api/v1 di atas + parsing format
+# list StatisticItem. Konfirmasi ulang di dnsdist 1.9.x (Debian 13).
+# api_key DIISI install.sh dari /etc/dnsdist/api.key yang dibuat acak;
+# JANGAN tulis kunci di sini secara manual kecuali mengganti kunci.
+[dnsdist]
+stats_url = http://127.0.0.1:8083/api/v1/servers/localhost/statistics
+api_key =
+
+# --------------------------------------------------------------- unbound
+[unbound]
+control = unbound-control
+
+# ------------------------------------------------------------------ bird
+[bird]
+control = birdc
+
+# --------------------------------------------------------------- metrics
+# Allowlist jaringan manajemen untuk /metrics dashboard (dipisah koma).
+# Prometheus eksternal HARUS ada di daftar ini; jaringan pelanggan TIDAK.
+[metrics]
+allowlist = 127.0.0.1/32,::1/128,<JARINGAN-MANAJEMEN>
+# token: bila diisi, /metrics butuh Bearer token ini (lapis kedua di
+# samping allowlist IP) dan metrics_test dashboard mengirimkannya.
+# Kosong = hanya allowlist (perilaku lama; scraper Prometheus lama tetap jalan).
+token =
+
+# -------------------------------------------------------------- security
+[security]
+session_hours = 8
+# Idle timeout sesi dashboard (menit). Sesi ditolak bila tidak aktif
+# lebih lama dari ini (M2). Klaim di login.html sudah disesuaikan.
+session_idle_minutes = 60
+# https: 0 = HTTP polos (default; cookie tanpa Secure), 1 = HTTPS.
+# Bila https=1, sertifikat WAJIB ada di tls_cert/tls_key, kalau tidak
+# dashboard gagal start (fail-fast, H5). Cookie Secure mengikuti https.
+# Untuk mengaktifkan: sediakan sertifikat (self-signed atau internal CA),
+# set https=1, restart cegatan-dashboard. Akses jadi https://<IP>:8080.
+https = 0
+tls_cert = /etc/cegatan/tls/cert.pem
+tls_key = /etc/cegatan/tls/key.pem
+
+# ------------------------------------------------------------------ rtbh
+# Penggabungan RTBH (rtbh-merge.sh) + batas yang dipakai dashboard.
+# community ditulis "AS,VALUE" (tanpa kurung); rtbh-merge.sh yang
+# mengubahnya ke bentuk BIRD [(AS, VALUE)] di berkas gabungan.
+# (L18) Kunci kominfo_feed_url DIHAPUS 2026-12-04: rtbh-merge.sh membaca
+# kunci itu tetapi tidak pernah mengunduh feed dari URL tersebut, jadi
+# lapis Kominfo RTBH selalu kosong dan operator bisa salah mengira feed
+# aktif. Bila kelak feed diimplementasikan, tambahkan lagi kunci ini
+# BERSAMA implementasi unduhnya di rtbh-merge.sh (subagent shell).
+# mgmt_networks: jaringan yang TIDAK BOLEH masuk RTBH (lindungi infra).
+# service_ips: IP layanan sendiri yang TIDAK BOLEH masuk RTBH.
+[rtbh]
+sources_dir = /etc/bird/rtbh-sources
+merged_file = /etc/bird/kominfo_blackhole.conf
+next_hop = 192.0.2.1
+community = 65001,666
+bird_table = rtbh4
+drop_threshold_pct = 20
+allow_broad_prefix = false
+sinkhole_ips = 139.255.196.196,182.23.79.195
+service_ips = <IP-MANAJEMEN>,<IP-DNSDIST>
+mgmt_networks = <JARINGAN-MANAJEMEN>
+max_prefix_len_v4 = 24
+# Batas keluasan prefix IPv6 (L7). Prefix IPv6 yang lebih luas dari ini
+# ditolak dashboard dan rtbh-merge.sh.
+max_prefix_len_v6 = 48
+default_community = 65001:666
+
+# --------------------------------------------------------------- kominfo
+# Sync blacklist dari slave Kominfo (sync-kominfo-axfr.sh).
+# KUNCI YANG DIBACA SCRIPT dari bagian ini: zone_file, domains_file,
+# merge_script, drop_threshold_pct. Koneksi ke slave (host/user/key/port)
+# dibaca dari bagian [relay] di bawah -- BUKAN dari sini (script membaca
+# [relay] untuk koneksi, baik saat jalan di vsaas maupun di appliance).
+# MODEL SATU FILE: script ini menulis DAFTAR DOMAIN bersih ke
+# domains_file di bawah (di lists_dir), lalu memanggil merge_script;
+# merge yang membangun SATU bl_isp.cdb efektif. Script ini TIDAK lagi
+# menulis CDB langsung (tidak ada lagi cdb_file/cdb_input di sini).
+[kominfo]
+zone_file = /var/lib/cegatan/kominfo.zone
+domains_file = /var/lib/cegatan/lists/kominfo-domains.txt
+merge_script = /opt/cegatan/scripts/merge-blacklist.sh
+drop_threshold_pct = 20
+
+# ----------------------------------------------------------- domains_isp
+# Sync file domains_isp Komdigi (sync-domains-isp.sh): sumber domain
+# tambahan + 828 IP untuk lapis RTBH domains-isp.
+[domains_isp]
+url = https://trustpositif.komdigi.go.id/assets/db/domains_isp
+file = /var/lib/cegatan/domains_isp
+min_size_bytes = 100000000
+domains_file = /var/lib/cegatan/domains-isp-domains.txt
+rtbh_file = /etc/bird/rtbh-sources/domains-isp.conf
+drop_threshold_pct = 20
+growth_threshold_pct = 50
+merge_script = /opt/cegatan/scripts/rtbh-merge.sh
+
+# ---------------------------------------------------------------- custom
+# Sync blacklist custom (sync-custom-blacklist.sh). Sumber dibaca dari
+# custom-sources.json (ditulis dashboard, menu Blacklist custom).
+# MODEL SATU FILE (baru): script ini menulis DAFTAR DOMAIN gabungan
+# sumber custom aktif ke list_file di bawah, lalu memanggil
+# merge-blacklist.sh; merge yang membangun SATU bl_isp.cdb efektif.
+# IP/CIDR hasil parse TIDAK masuk CDB (inert untuk dnsdist) -- disimpan
+# di ips_file untuk opsi RTBH.
+[custom]
+sources_json = /etc/cegatan/custom-sources.json
+whitelist_lua = /etc/dnsdist/whitelist.lua
+whitelist_txt = /etc/cegatan/whitelist.txt
+main_domains_file = /var/lib/cegatan/lists/kominfo-domains.txt
+list_file = /var/lib/cegatan/lists/custom-domains.txt
+merge_script = /opt/cegatan/scripts/merge-blacklist.sh
+ips_file = /var/lib/cegatan/custom-ips.txt
+wildcards_file = /var/lib/cegatan/custom-wildcards.txt
+state_dir = /var/lib/cegatan/custom
+drop_threshold_pct = 20
+growth_threshold_pct = 100
+
+# ----------------------------------------------------------------- relay
+# Relay vsaas -> slave Kominfo (DIPASANG DI VSAAS oleh install-relay.sh,
+# BUKAN di appliance). Bagian ini DIBACA sync-kominfo-axfr.sh untuk
+# koneksi slave + tujuan push -- baik saat jalan di vsaas (relay) maupun
+# di appliance (sync langsung, bila diaktifkan).
+# Kunci yang dibaca script:
+#   slave_host/slave_user/slave_zone/slave_ssh_key/slave_ssh_port :
+#     mesin slave Kominfo. slave_ssh_key kosong = pakai key default SSH
+#     (~/.ssh/id_rsa); di vsaas key itu SUDAH ada dan bekerja.
+#   appliance_host/appliance_user/appliance_ssh_key :
+#     tujuan push (VM appliance) + key SSH vsaas -> appliance.
+#     appliance_ssh_key kosong = key default SSH.
+#   appliance_domains_file : file daftar di APPLIANCE yang ditimpa push
+#     (lalu merge dijalankan DI appliance oleh script relay itu sendiri).
+#   serial_state_file : serial SOA terakhir yang berhasil di-sync
+#     (short-circuit: AXFR hanya bila serial berubah / --force).
+#   status_file : status JSON terakhir (dibaca dashboard; juga didorong
+#     ke appliance tiap jalan).
+#   relay_ssh_key : key yang DIBUAT DI APPLIANCE untuk SSH appliance ->
+#     vsaas (dipakai tombol "Sync sekarang" dashboard; pubkey-nya harus
+#     ada di /root/.ssh/authorized_keys di vsaas).
+#   TIDAK ada lagi kunci list_staging_file / cdb_staging_file: push daftar
+#   + picu merge dilakukan script relay itu sendiri; CDB TIDAK pernah
+#   didorong dari vsaas (satu-satunya penulis bl_isp.cdb adalah
+#   merge-blacklist.sh DI appliance).
+[relay]
+slave_host = 10.1.1.34
+slave_user = root
+slave_zone = trustpositifkominfo
+slave_ssh_key =
+slave_ssh_port = 22
+appliance_host = <IP-APPLIANCE>
+appliance_user = root
+appliance_ssh_port = 22
+appliance_ssh_key =
+appliance_domains_file = /var/lib/cegatan/lists/kominfo-domains.txt
+serial_state_file = /var/lib/cegatan/kominfo-serial
+status_file = /var/lib/cegatan/sync-status.json
+relay_ssh_key = /etc/cegatan/relay_ssh_key
+
+# ----------------------------------------------------------------- merge
+# Pagar merge blacklist (merge-blacklist.sh): tolak hasil merge bila
+# jumlah domain turun lebih dari ambang ini dibanding merge sebelumnya.
+[merge]
+drop_threshold_pct = 20

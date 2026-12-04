@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Panduan Format Daftar — CEGATAN</title>
+<link rel="stylesheet" href="/static/css/theme.css">
+<link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+<main class="content" style="max-width:860px">
+  <p><a href="/#blacklist-custom">&larr; Kembali ke Blacklist Custom</a></p>
+  <h1>Panduan format daftar blacklist custom</h1>
+  <p class="muted">Halaman ini menjelaskan format yang diterima parser Cegatan saat mengolah daftar blacklist custom. Format yang paling aman: <strong>satu entri per baris</strong>, tanpa kolom tambahan.</p>
+
+  <div class="card">
+    <h2>Aturan utama</h2>
+    <ul>
+      <li><strong>Satu baris, satu entri.</strong> Jangan mencampur domain dan keterangan dalam satu baris.</li>
+      <li><strong>Domain ditulis tanpa skema dan tanpa path.</strong> Tulis nama domainnya saja, bukan alamat halaman lengkap. Parser akan memotong skema, path, dan port bila terlanjur ada, tetapi daftar yang bersih jauh lebih aman.</li>
+      <li><strong>IP polos dan CIDR boleh berada di file yang sama dengan domain.</strong> Parser memisahkannya sendiri: domain masuk ke daftar domain, IP polos masuk ke daftar IP, CIDR masuk ke daftar prefix. Bila daftar hanya berisi IP, nyatakan sejak awal supaya bisa divalidasi lebih ketat.</li>
+      <li><strong>Wildcard ditulis eksplisit.</strong> Untuk memblokir satu domain beserta seluruh subdomainnya, tulis domain induknya dan nyatakan itu sebagai aturan wildcard sesuai format sumber yang dipilih. Jangan menulis ratusan subdomain satu per satu.</li>
+      <li><strong>Komentar diawali tanda pagar (#).</strong> Baris kosong dan baris komentar dilewati parser.</li>
+      <li><strong>Jangan menyalin teks dari dokumen pengolah kata.</strong> Karakter tak terlihat, tanda kutip miring, dan huruf rusak adalah penyebab penolakan paling umum. Salin dari editor teks polos (plain text) atau tulis langsung di editor teks.</li>
+      <li><strong>Huruf kecil lebih aman.</strong> Parser menurunkan huruf menjadi kecil dan membuang titik di akhir nama, tetapi daftar yang sudah bersih mengurangi risiko salah tafsir.</li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <h2>Contoh benar</h2>
+    <pre class="code"># komentar diawali tanda pagar
+contoh-domain-diblokir.example
+sub.contoh-lain.example
+203.0.113.10
+198.51.100.0/24
+*.contoh-wildcard.example</pre>
+  </div>
+
+  <div class="card">
+    <h2>Contoh salah — jangan ditulis seperti ini</h2>
+    <pre class="code">https://contoh-salah.example/halaman/artikel   # skema + path, tulis domainnya saja
+contoh-salah.example, alasan: judi              # keterangan dalam satu baris
+CONTOH-SALAH.EXAMPLE                             # huruf besar (parser membetulkan, tapi hindari)
+contoh-salah.example.                            # titik di akhir nama
+"contoh-salah.example"                           # tanda kutip dari salinan pengolah kata
+203.0.113.999                                    # alamat IP tidak sah
+contoh salah.example                             # spasi di tengah nama</pre>
+  </div>
+
+  <div class="card">
+    <h2>Yang dilakukan parser pada tiap baris</h2>
+    <ol>
+      <li>Unduh ke berkas sementara. Bila ukuran atau checksum sama dengan unduhan sebelumnya, berhenti dan catat sebagai tidak berubah.</li>
+      <li>Buang baris kosong, komentar, header, dan baris yang karakternya rusak. Baris rusak dihitung dan sampelnya disimpan di laporan parsing — tidak dibuang diam-diam.</li>
+      <li>Bersihkan tiap entri: potong skema dan path bila berbentuk URL, potong port, turunkan huruf, buang titik di akhir nama, ubah nama internasional menjadi punycode.</li>
+      <li>Pisahkan menurut jenis: domain, IPv4/IPv6 polos, CIDR, atau karantina bila tidak cocok dengan ketiganya.</li>
+      <li>Tangani wildcard secara eksplisit dan tandai di laporan agar cakupannya jelas.</li>
+      <li>Buang duplikat di dalam sumber, tandai tumpang tindih dengan daftar utama dan whitelist. <strong>Whitelist selalu menang</strong>: entri custom yang bertabrakan dengan whitelist tidak diterapkan dan dicatat alasannya.</li>
+      <li>Terapkan pagar jumlah: bila hasil parsing menyusut atau membengkak jauh dari hasil sebelumnya, penerapan ditahan dan menunggu persetujuan operator.</li>
+      <li>Bangun CDB baru dari gabungan daftar utama dan semua sumber custom aktif, validasi dengan pencarian uji, tukar secara atomik, lalu muat ulang lookup dnsdist.</li>
+      <li>Simpan laporan parsing per run: baris masuk, diterima sebagai domain/IP/prefix, duplikat, ditolak, karantina, dan tertahan whitelist.</li>
+    </ol>
+  </div>
+
+  <p class="muted">Sumber custom menambah daftar utama, tidak pernah menghapus entri dari sumber Kominfo.</p>
+  <p><a href="/#blacklist-custom">&larr; Kembali ke Blacklist Custom</a></p>
+</main>
+</body>
+</html>

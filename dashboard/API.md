@@ -1,0 +1,614 @@
+# API Dashboard Cegatan — Backend
+
+Backend: Python 3 **stdlib saja** (`http.server`, `sqlite3`, `hashlib`,
+`json`, `urllib`, `subprocess`, `configparser`). Satu proses, threaded.
+Tidak ada Flask/FastAPI/pip — installer Debian fresh bisa jalan langsung.
+
+Basis URL: `http://127.0.0.1:8080` (default; lihat `[server]` di config).
+Semua respons JSON: `{"ok": true, "data": ...}` atau
+`{"ok": false, "error": "..."}`. Semua waktu WIB (Asia/Jakarta, ISO-8601).
+
+## Menjalankan (uji lokal / sandbox)
+
+```bash
+cd ~/workspace/dnsbaru/cegatan-appliance/dashboard
+# 1. Buat config contoh (bila /etc/cegatan/cegatan.conf belum ada):
+#    salin contoh di bawah ke /tmp/cegatan-test/cegatan.conf
+# 2. Inisialisasi DB + buat admin:
+python3 app.py --config /tmp/cegatan-test/cegatan.conf --init-db
+CEGATAN_ADMIN_PASSWORD='RahasiaKuat123' \
+  python3 app.py --config /tmp/cegatan-test/cegatan.conf --create-admin
+# 3. Cek config + konektivitas (dnsdist/unbound/bird "unavailable" di
+#    sandbox itu WAJAR):
+python3 app.py --config /tmp/cegatan-test/cegatan.conf --check-config
+# 4. Jalankan server di port uji:
+python3 app.py --config /tmp/cegatan-test/cegatan.conf
+# 5. Uji login + ringkasan:
+curl -s -c cookies.txt -X POST http://127.0.0.1:18080/api/v1/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"RahasiaKuat123"}'
+curl -s -b cookies.txt http://127.0.0.1:18080/api/v1/summary
+```
+
+Tanpa `--config`, config dibaca dari `/etc/cegatan/cegatan.conf`. Bila file
+itu belum ada, dipakai default aman (listen `127.0.0.1:8080`, DB di
+`/var/lib/cegatan/cegatan.db`, atau `./data/cegatan.db` bila direktori
+tersebut tidak bisa dibuat). Server TIDAK pernah crash karena direktori
+data belum ada — direktori dibuat otomatis.
+
+### Contoh config minimal (`/etc/cegatan/cegatan.conf`)
+
+```ini
+[server]
+listen = 127.0.0.1
+port = 8080
+
+[paths]
+data_dir = /var/lib/cegatan
+dnsdist_acl = /etc/dnsdist/acl.conf
+whitelist = /etc/dnsdist/whitelist.lua
+rtbh_custom = /etc/bird/rtbh-sources/custom.conf
+rtbh_kominfo = /etc/bird/rtbh-sources/kominfo.conf
+rtbh_domains_isp = /etc/bird/rtbh-sources/domains-isp.conf
+rtbh_merged = /etc/bird/kominfo_blackhole.conf
+custom_sources = /etc/cegatan/custom-sources.json
+cdb_main = /var/lib/dnsdist/bl_isp.cdb
+# SATU file efektif: tidak ada lagi cdb_custom/bl_custom.cdb — entri
+# custom digabung ke bl_isp.cdb oleh merge-blacklist.sh.
+# Opsional (punya default): direktori file daftar per sumber untuk
+# merge + pelacakan asal, dan log rebuild merge manual.
+lists_dir = /var/lib/cegatan/lists
+merge_log = /var/log/cegatan/merge-manual.log
+sync_status = /var/lib/cegatan/sync-status.json
+sync_runs_dir = /var/lib/cegatan/sync-runs
+backup_dir = /var/lib/cegatan/backups
+scripts_dir = /opt/cegatan/scripts
+
+[relay]
+# Relay sync slave Kominfo di vsaas. vsaas_host + relay_ssh_key WAJIB
+# diisi agar POST /blacklist/sync-now aktif; bila kosong -> 503.
+# relay_script diambil dari config apa adanya (default di bawah); bila
+# file itu tidak ada di vsaas, itu urusan operator (terlihat di relay_log).
+# JANGAN isi kredensial nyata di repo — hanya di /etc/cegatan/cegatan.conf.
+vsaas_host =
+vsaas_port = 9292
+vsaas_user = root
+relay_ssh_key = /etc/cegatan/relay_key
+relay_script = /opt/cegatan/scripts/relay-sync-kominfo.sh
+relay_log = /var/log/cegatan/relay-manual.log
+
+[dnsdist]
+stats_url = http://127.0.0.1:8083/jsonstat
+api_key =
+
+[unbound]
+control = unbound-control
+
+[bird]
+control = birdc
+
+[metrics]
+allowlist = 127.0.0.1/32,::1/128
+# Token Bearer opsional untuk /metrics (lapis kedua di samping
+# allowlist; kosong = hanya allowlist). Bila diisi, scraper harus
+# mengirim "Authorization: Bearer <token>" ATAU memakai sesi login.
+token =
+
+[security]
+session_hours = 8
+# Idle timeout sesi (menit, default 60) + maks 3 sesi aktif per user.
+session_idle_minutes = 60
+# https=1: dashboard hanya melayani TLS (butuh tls_cert/tls_key) dan
+# cookie memakai flag Secure. Default 0 = HTTP.
+https = 0
+tls_cert = /etc/cegatan/tls/cert.pem
+tls_key = /etc/cegatan/tls/key.pem
+
+[rtbh]
+max_prefix_len_v4 = 24
+max_prefix_len_v6 = 48
+default_community = 65001:666
+sinkhole_ips = 139.255.196.196,182.23.79.195
+```
+
+Kredensial/API key TIDAK PERNAH ditulis di repo — hanya di
+`/etc/cegatan/cegatan.conf` pada appliance.
+
+## Peran
+
+| Peran | Hak |
+|---|---|
+| `penampil` | Baca semua menu; tidak boleh menulis; tidak boleh baca audit log |
+| `operator` | Semua hak penampil + tulis ACL/whitelist/blacklist-custom/RTBH-custom, backup, baca audit |
+| `admin` | Semua hak operator + kelola pengguna dashboard + rollback |
+
+Sesi: cookie `cegatan_session` (HttpOnly, SameSite=Lax, 8 jam). Token
+mentah tidak disimpan — yang disimpan sha256(token) di tabel `sessions`.
+Sesi terikat IP pemohon dan berakhir bila idle > 60 menit
+(`[security] session_idle_minutes`); maks 3 sesi aktif per user.
+Password: `hashlib.scrypt` n=32768 (salt acak 16 byte), format
+`scrypt$<n>$<salt-hex>$<hash-hex>`; hash lama (pbkdf2 / scrypt n=16384)
+tetap diterima lalu di-upgrade transparan saat login berhasil.
+Password minimal 12, maks 128 karakter; username `^[A-Za-z0-9_.-]{3,64}$`.
+Login di-rate-limit: 5 gagal per IP+username dalam 15 menit -> 429
+selama 15 menit; login sukses/gagal dicatat ke audit log
+(`auth.login-ok` / `auth.login-failed` / `auth.login-blocked`).
+
+Semua POST/PUT/DELETE (kecuali login) wajib membawa header
+`X-CSRF-Token` (token per sesi dari respons login / `GET /auth/me`)
+dan lolos cek `Origin`. Unduh backup memakai token sekali pakai
+(`download_token` dari `POST /system/backup`, berlaku 10 menit).
+File `cegatan.db` dibuat mode 600. Error 500 mengembalikan pesan
+generik + ID korelasi (`ref: xxxx`); detail lengkap hanya di stderr
+server.
+
+## Endpoint
+
+### Tanpa login
+
+| Method | Path | Keterangan |
+|---|---|---|
+| GET | `/health` | `{"ok": true}` — liveness |
+| GET | `/metrics` | Prometheus (BUKAN /api/v1; dibatasi allowlist `[metrics]`, di luar allowlist → 403) |
+| POST | `/api/v1/auth/login` | Body `{"username","password"}` → set cookie sesi + `{"user","expires_at"}` |
+
+### Auth (login)
+
+| Method | Path | Peran | Keterangan |
+|---|---|---|---|
+| POST | `/api/v1/auth/logout` | login | Hapus sesi + hapus cookie |
+| GET | `/api/v1/auth/me` | login | Profil user sesi berjalan |
+
+### Monitoring (baca)
+
+| Method | Path | Peran | Keterangan |
+|---|---|---|---|
+| GET | `/api/v1/summary` | login | Status layanan, QPS, rasio blokir, sync terakhir, sesi BGP; sekaligus menyimpan agregat menit ini |
+| GET | `/api/v1/live` | login | QPS, blocked/allowed, cache hit ratio, latensi, riwayat 60 menit. `top_blocked_domains`/`top_clients` kosong bila log per query belum diaktifkan (dijelaskan di `top_domains_note`) |
+| GET | `/api/v1/stats/dns?minutes=60` | login | Lalu lintas, penegakan, rekursi, kode respons, kinerja + riwayat agregat |
+| GET | `/api/v1/blacklist?q=<domain>` | login | Status SATU file efektif `bl_isp.cdb` (merge Kominfo + custom) + daftar custom (`lists/custom-domains.txt`): ada/tidak, ukuran, mtime, jumlah record; bila `q` diisi: lookup suffix-aware `cdb -q` + cek daftar custom + status whitelist + asal domain (`sources`); plus riwayat sync + field `sync_status` (status sync slave Kominfo dari `sync-status.json`, lihat "Blacklist — status sync slave Kominfo" di bawah) + field `merge` (manifest merge) + field `sources_info` (info file per sumber) |
+| GET | `/api/v1/metrics-status` | login | Status exporter (`exporters`: dnsdist/unbound/bird/dashboard, masing-masing `name`/`url`/`status` "up"/"down") + status komponen + contoh scrape config Prometheus |
+| POST | `/api/v1/metrics-status` | login | Body `{"action":"test","exporter":"dnsdist\|unbound\|bird\|dashboard"}` → uji exporter dari sisi server, jawab `{"ok","exporter","detail"}` |
+| GET/POST | `/api/v1/dns-test` | login | Body/query `{"domain"}` → `dig @127.0.0.1 <domain>` (timeout 5 dtk) + cek `cdb -q` + deteksi jawaban sinkhole `lamanlabuh.aduankonten.id` |
+| GET | `/api/v1/logs?kind=dnsdist|unbound|bird|sync|audit&n=100` | login (`audit` → operator/admin) | `journalctl -u <service>` / laporan sync JSON / audit log (filter `user`, `action`, `from`, `to`, `offset`) |
+
+### ACL — Klien dan ACL (tulis)
+
+| Method | Path | Peran | Body |
+|---|---|---|---|
+| GET | `/api/v1/acl` | login | — |
+| POST | `/api/v1/acl` | operator | `{"cidr":"10.1.1.0/24","group_name":"pelanggan","note":"...","enabled":true}` |
+| PUT | `/api/v1/acl/{id}` | operator | field yang sama (parsial boleh) |
+| DELETE | `/api/v1/acl/{id}` | operator | — |
+
+CIDR divalidasi (`ipaddress`); IP polos otomatis `/32` (IPv4) / `/128`
+(IPv6). Setiap perubahan menulis ulang `/etc/dnsdist/acl.conf`,
+memanggil reload dnsdist, dan dicatat di audit log. Respons memuat
+`reload: {"ok": bool, "detail": "..."}` — bila reload gagal, DB + file
+tetap konsisten dan kegagalan dilaporkan apa adanya.
+
+### Blacklist — status sync slave Kominfo + sync manual
+
+| Method | Path | Peran | Body |
+|---|---|---|---|
+| GET | `/api/v1/blacklist` | login | … + field `sync_status` (di bawah) |
+| POST | `/api/v1/blacklist/sync-now` | operator | — (tanpa body) |
+
+**`sync_status`** — isi `sync-status.json` yang ditulis relay vsaas ke
+appliance (`[paths] sync_status`, default
+`/var/lib/cegatan/sync-status.json`), ditambah `available: true`:
+
+```json
+{"available": true, "source": "kominfo-slave", "zone": "trustpositifkominfo",
+ "serial": 26120400, "serial_checked_at": "2026-12-04T14:30:00+07:00",
+ "last_sync_at": "2026-12-04T07:11:00+07:00", "last_sync_status": "ok",
+ "last_error": null, "records": 10341573,
+ "cdb_sha256": "…", "cdb_bytes": 469941447,
+ "slave_reachable": true, "slave_host": "10.1.1.34"}
+```
+
+`last_sync_status`: `ok` | `failed` | `unchanged`. Bila file belum ada
+(relay belum pernah jalan) atau tidak bisa dibaca:
+
+```json
+{"available": false, "note": "status sync belum tersedia — relay belum pernah jalan"}
+```
+
+**POST `/api/v1/blacklist/sync-now`** — sync manual: backend menjalankan
+SSH dari appliance ke vsaas (`[relay]`: `vsaas_host`, `vsaas_port` default
+9292, `vsaas_user` default `root`, `relay_ssh_key`, `relay_script` default
+`/opt/cegatan/scripts/relay-sync-kominfo.sh`) untuk menjalankan script
+relay dengan `--force`, di latar belakang (`setsid`, log ke `[relay]
+relay_log`, default `/var/log/cegatan/relay-manual.log`). Respons HTTP
+**tidak menunggu sync selesai** (sync penuh butuh menit) — progres
+dipantau lewat `sync_status` di atas dan log relay. SSH memakai
+`BatchMode=yes` + `ConnectTimeout=15` (timeout untuk *memulai* koneksi,
+bukan untuk selesai) + `StrictHostKeyChecking=accept-new`.
+
+- Bila `[relay] vsaas_host` kosong, atau `relay_ssh_key` kosong / file
+  tidak ditemukan → **503** dengan pesan jelas ("relay SSH belum
+  dikonfigurasi — … lihat README bagian relay vsaas"). Bila `ssh` gagal
+  dijalankan → 503 juga. Path `relay_script` diambil dari config apa
+  adanya; bila file itu tidak ada di vsaas, itu urusan operator (error
+  terlihat di `relay_log`).
+- Sukses → **202** `{"started": true, "message": "…", "vsaas_host": "…",
+  "script": "…", "log": "…"}`. Aksi dicatat di audit log
+  (`blacklist.sync-now`).
+
+#### Cara uji (sandbox)
+
+```bash
+# 1. Tanpa config [relay] -> harus 503 yang jelas, bukan crash:
+curl -s -b cookies.txt -X POST http://127.0.0.1:18080/api/v1/blacklist/sync-now
+# {"ok": false, "error": "relay SSH belum dikonfigurasi — isi [relay] vsaas_host di cegatan.conf (lihat README bagian relay vsaas)"}
+
+# 2. Dengan sync-status.json contoh (tanpa relay):
+mkdir -p /tmp/cegatan-test
+cat > /tmp/cegatan-test/sync-status.json <<'EOF'
+{"source":"kominfo-slave","zone":"trustpositifkominfo","serial":26120400,
+ "serial_checked_at":"2026-12-04T14:30:00+07:00","last_sync_at":"2026-12-04T07:11:00+07:00",
+ "last_sync_status":"failed","last_error":"AXFR timeout ke slave","records":10341573,
+ "cdb_sha256":"00","cdb_bytes":469941447,"slave_reachable":false,"slave_host":"10.1.1.34"}
+EOF
+#    arahkan [paths] sync_status ke file itu di config uji, lalu:
+curl -s -b cookies.txt http://127.0.0.1:18080/api/v1/blacklist | python3 -m json.tool
+#    -> field sync_status terisi; di view Blacklist tampil alert merah
+#       "Slave Kominfo tidak terjangkau" + "Sync terakhir GAGAL".
+```
+
+### Blacklist custom (sumber)
+
+| Method | Path | Peran | Body |
+|---|---|---|---|
+| GET | `/api/v1/blacklist-custom` | login | — |
+| POST | `/api/v1/blacklist-custom` | operator | `{"name","url","format":"plain\|hosts\|rpz\|mixed\|csv","enabled":true}` |
+| PUT | `/api/v1/blacklist-custom/{id}` | operator | field yang sama; bila `enabled` berubah, picu rebuild merge (lihat di bawah) |
+| DELETE | `/api/v1/blacklist-custom/{id}` | operator | — |
+| POST | `/api/v1/blacklist-custom/{id}/download` | operator | Pemicu unduh sekarang via helper `sync-custom` (lihat "Asumsi reload/apply") |
+| GET | `/api/v1/blacklist-custom/domains?q=&limit=&offset=` | login | Daftar domain custom aktif dari sumber `manual` (paginasi + pencarian; file belum ada → list kosong) |
+| POST | `/api/v1/blacklist-custom/domains` | operator | `{"domains": [...]}` atau `{"text": "a.example\nb.example"}` — tambah domain langsung (lihat "Domain custom langsung") |
+| DELETE | `/api/v1/blacklist-custom/domains` | operator | `{"domains": [...]}` — hapus domain dari sumber `manual` (un-blacklist) |
+
+Perubahan sumber menulis ulang `/etc/cegatan/custom-sources.json` dan
+dicatat di audit log.
+
+### Blacklist — merge gabungan (SATU file efektif bl_isp.cdb)
+
+Blacklist dnsdist punya 2 metode yang saling melengkapi dan mengarah ke
+**SATU file efektif `bl_isp.cdb`** (tidak ada lagi `bl_custom.cdb`
+terpisah): (1) otomatis — relay tarik AXFR slave Kominfo, parse, bangun
+CDB (serial-triggered); (2) manual — operator isi URL blacklist di
+dashboard, dashboard unduh lalu parse dengan aturan yang sama. Keduanya
+ditulis sebagai file daftar per sumber di `/var/lib/cegatan/lists/`
+(`kominfo-domains.txt`, `custom/<slug>.txt`, gabungan custom aktif
+`custom-domains.txt`) lalu digabung oleh `scripts/merge-blacklist.sh`
+— SATU-SATUNYA penulis `bl_isp.cdb` — menjadi CDB efektif. IP/CIDR dari
+sumber custom TIDAK masuk CDB (inert), disimpan di
+`/var/lib/cegatan/custom-ips.txt`. Asal tiap entri dilacak lewat file
+daftar per sumber + manifest, supaya bisa diaudit dan satu sumber bisa
+dimatikan tanpa mengganggu yang lain.
+
+**Field `merge`** pada `GET /api/v1/blacklist` — isi
+`lists/merge-manifest.json` bila ada (ditambah `available: true`):
+
+```json
+{"available": true, "merged_at": "2026-12-04T07:12:00+07:00",
+ "sources": [{"name": "kominfo", "kind": "kominfo", "enabled": true,
+   "entries": 10341573, "file": "kominfo-domains.txt"},
+  {"name": "manual", "kind": "manual", "enabled": true,
+   "entries": 12, "file": "custom/manual.txt"}],
+ "total_unique": 10341585, "overlap_kominfo_custom": 500,
+ "cdb_sha256": "…", "cdb_bytes": 469941447,
+ "cdb_path": "/var/lib/dnsdist/bl_isp.cdb"}
+```
+
+Bila file belum ada (merge belum pernah jalan):
+
+```json
+{"available": false, "note": "manifest merge belum tersedia — merge-blacklist.sh belum pernah jalan"}
+```
+
+**Pencarian domain (`GET /api/v1/blacklist?q=<domain>`)** — bila domain
+TERBLOKIR (`cdb -q` ketemu), field `lookup.sources` berisi nama sumber
+yang mengandung domain itu, ditentukan lewat `grep -Fx` (timeout 10
+detik per file) pada `kominfo-domains.txt` dan tiap
+`custom/<slug>.txt`, dengan panduan manifest (sumber nonaktif dilewati
+karena tidak ikut CDB efektif):
+
+```json
+{"lookup": {"domain": "spam.example", "blocked": true,
+  "blocked_main": true, "blocked_custom": false,
+  "whitelisted": null, "sources": ["kominfo", "manual"],
+  "lookup_error": null}}
+```
+
+Bila domain TIDAK terblokir, `sources` = `[]`. Bila file daftar belum
+ada, atau domain terblokir tapi tidak ditemukan di daftar mana pun,
+asal = `"unknown"` (`sources: ["unknown"]`).
+
+**PUT `/api/v1/blacklist-custom/{id}` — rebuild saat enable/disable.**
+Bila nilai `enabled` berubah, backend menulis ulang
+`custom-sources.json` lalu menjalankan `merge-blacklist.sh` di latar
+belakang (`subprocess.Popen`, log ke `/var/log/cegatan/merge-manual.log`)
+tanpa memblokir respons; perubahan dicatat di audit log. Respons
+memuat status pemicu rebuild:
+
+```json
+{"item": {"id": 2, "name": "uji-sumber", "enabled": 0, "...": "..."},
+ "rebuild": {"triggered": true, "script": "/opt/cegatan/scripts/merge-blacklist.sh",
+   "log": "/var/log/cegatan/merge-manual.log", "pid": 1234,
+   "detail": "rebuild CDB gabungan dimulai di latar belakang; pantau log …"}}
+```
+
+Bila script belum ada, `triggered: false` dengan pesan jelas bahwa CDB
+gabungan akan di-rebuild pada sync berikutnya. Bila `enabled` tidak
+berubah (hanya nama/url/format), rebuild tidak dipicu
+(`triggered: false`, "tidak ada perubahan status aktif …").
+
+### Blacklist — domain custom langsung (sumber "manual")
+
+Form di view Blacklist Custom untuk mengetik satu/beberapa domain yang
+LANGSUNG masuk daftar custom dan LANGSUNG berlaku — tidak menunggu sync
+Kominfo berikutnya. Domain disimpan di
+`/var/lib/cegatan/lists/custom/manual.txt` (satu domain per baris,
+sorted dedup) sebagai sumber khusus bernama `manual` (`kind=manual`,
+tanpa URL). Backend memastikan entri sumber `manual` ada di
+`/etc/cegatan/custom-sources.json` (`kind=manual`, `enabled=true`)
+supaya merge selalu menyertakannya, lalu memicu `merge-blacklist.sh`
+di latar belakang (log `/var/log/cegatan/merge-manual.log`) agar CDB
+efektif dibangun ulang dan di-swap atomik.
+
+**PERSISTEN:** karena `manual.txt` adalah file daftar yang dibaca merge
+setiap kali, entri TIDAK hilang saat sync Kominfo berikutnya membangun
+ulang CDB.
+
+**POST `/api/v1/blacklist-custom/domains`** — body `{"domains":
+["a.example", "b.example"]}` atau `{"text": "a.example\nb.example"}`
+(keduanya diterima). Tiap domain divalidasi (lowercase, format domain
+valid, panjang wajar); yang tidak valid dilaporkan, bukan digagalkan
+semua. Respons:
+
+```json
+{"added": 2, "added_domains": ["a.example", "b.example"],
+ "skipped_duplicate": 1, "skipped_domains": ["c.example"],
+ "invalid": ["bukan domain"], "rebuild": {"triggered": true, "...": "..."}}
+```
+
+Bila tidak ada domain baru, rebuild tidak dipicu. Aksi dicatat di audit
+log (`blacklist-custom-domain.add`).
+
+**DELETE `/api/v1/blacklist-custom/domains`** — body `{"domains":
+["a.example"]}` (un-blacklist): hapus dari `manual.txt` lalu picu
+merge lagi bila ada yang terhapus. Respons `{"removed": 1,
+"removed_domains": ["a.example"], "not_found": [], "rebuild": {...}}`.
+Aksi dicatat di audit log (`blacklist-custom-domain.delete`).
+
+**GET `/api/v1/blacklist-custom/domains?q=&limit=&offset=`** — daftar
+domain custom AKTIF dari `manual.txt` dengan pencarian substring (`q`)
++ paginasi (`limit` default 100, maks 500; `offset` default 0).
+Respons `{"items": ["a.example"], "total": 1, "limit": 100,
+"offset": 0}`. Bila file belum ada, kembalikan list kosong, bukan error.
+
+### Blacklist / RTBH — panel info file sumber
+
+**Field `sources_info`** pada `GET /api/v1/blacklist` — array per
+sumber, diambil dari `merge-manifest.json` (jumlah per sumber),
+`sync-status.json` (serial + status sync Kominfo), file daftar per
+sumber (ukuran + mtime), laporan run JSON di `sync-runs/` (sha256 +
+status per sumber bila ada), dan DB `blacklist_sources` (URL +
+`last_status` custom). Nilai yang tidak tersedia diisi `null` /
+`"unknown"` — bukan karangan:
+
+```json
+{"sources_info": [{"name": "kominfo", "kind": "kominfo",
+  "source_label": "AXFR slave Kominfo", "rows": 10341573,
+  "last_update": "2026-12-04T07:11:00+07:00", "serial": 26120400,
+  "file_size": 203401234, "sha256": "…", "last_status": "ok"},
+ {"name": "manual", "kind": "manual",
+  "source_label": "manual (input operator)", "rows": 12,
+  "last_update": "2026-12-04T15:00:00+07:00", "file_size": 210,
+  "sha256": "unknown", "last_status": "unknown"}]}
+```
+
+`serial` hanya ada pada sumber Kominfo. `source_label` sumber custom
+adalah URL-nya.
+
+**Field `files_info`** pada `GET /api/v1/rtbh` — array per file lapis
+prefix RTBH, dari laporan run `rtbh-merge` + ukuran/jumlah route file
+lapis di `/etc/bird/rtbh-sources/`:
+
+```json
+{"files_info": [{"name": "kominfo", "source_label": "hub Kominfo",
+  "prefixes": 92690, "last_update": "2026-12-04T08:20:00+07:00",
+  "file_size": 12345678, "last_status": "unknown"},
+ {"name": "merged", "source_label": "gabungan (rtbh-merge)",
+  "prefixes": 92691, "last_update": "2026-12-04T08:20:00+07:00",
+  "file_size": 12346000, "last_status": "ok"}]}
+```
+
+Bila data belum tersedia, panel dashboard menampilkan "belum tersedia"
+— jangan tampilkan angka karangan.
+
+### Whitelist
+
+| Method | Path | Peran | Body |
+|---|---|---|---|
+| GET | `/api/v1/whitelist` | login | — |
+| POST | `/api/v1/whitelist` | operator | `{"domain":"contoh.example","reason":"wajib","expires_at":"2027-01-01"}` |
+| PUT | `/api/v1/whitelist/{id}` | operator | field yang sama |
+| DELETE | `/api/v1/whitelist/{id}` | operator | — |
+
+Domain dinormalisasi (lowercase, IDN → punycode). `reason` wajib.
+Entri kedaluwarsa tetap ada di DB tetapi TIDAK ditulis ke
+`whitelist.lua`. Setiap perubahan menulis ulang file + reload dnsdist +
+audit.
+
+### RTBH
+
+| Method | Path | Peran | Body |
+|---|---|---|---|
+| GET | `/api/v1/rtbh` | login | Tiga lapis: `kominfo` + `domains-isp` (read-only, jumlah route dari file) + `custom` (DB) + status BIRD + field `files_info` (info file prefix per lapis, lihat "Blacklist / RTBH — panel info file sumber") |
+| POST | `/api/v1/rtbh` | operator | `{"prefix":"203.0.113.10","community":"65001:666","reason":"wajib","expires_at":null,"enabled":true}` |
+| POST | `/api/v1/rtbh/rollback` | admin | Kembalikan gabungan `kominfo_blackhole.conf` ke backup terbaru rtbh-merge (`*.bak-YYYYMMDD-HHMMSS`) + `birdc configure` + verifikasi jumlah route; jawab `{"restored_from","expected_routes","installed_routes","match"}` |
+| PUT | `/api/v1/rtbh/{id}` | operator | field yang sama |
+| DELETE | `/api/v1/rtbh/{id}` | operator | — |
+
+- IP polos otomatis `/32` (IPv4) / `/128` (IPv6).
+- `reason` WAJIB; `community` format `AS:VALUE` (default `65001:666`).
+- Pagar keamanan: IPv4 tidak lebih luas dari `/24` (config
+  `rtbh.max_prefix_len_v4`); prefix yang memuat IP sinkhole Kominfo
+  (`139.255.196.196`, `182.23.79.195`), next-hop `192.0.2.1`, loopback,
+  link-local, atau multicast DITOLAK.
+- Entri nonaktif/kedaluwarsa tidak ikut ditulis ke
+  `/etc/bird/rtbh-sources/custom.conf`. Setiap perubahan memanggil
+  `rtbh-merge` + audit; respons memuat `apply: {"ok","detail"}`.
+
+### Sistem
+
+| Method | Path | Peran | Keterangan |
+|---|---|---|---|
+| GET | `/api/v1/system` | login | Status service, resource, daftar backup; `users` hanya bila admin |
+| POST | `/api/v1/system/users` | admin | `{"username","password","role":"penampil\|operator\|admin"}` (password ≥ 8 karakter) |
+| DELETE | `/api/v1/system/users/{username}` | admin | Tidak bisa hapus diri sendiri / admin terakhir |
+| POST | `/api/v1/system/backup` | operator | Arsip `tar.gz` (config + ACL + whitelist + RTBH + custom-sources + DB) ke `backup_dir`; jawab JSON `{"file","path","size","files"}` |
+| GET | `/api/v1/system/backup?file=<nama>.tar.gz` | operator | UNDUH tarball yang dibuat POST di atas (respons berkas `application/gzip`, bukan JSON; nama file harus polos, tanpa `/` atau `..`) |
+| POST | `/api/v1/system/rollback` | admin | Body `{"file":"cegatan-backup-<stamp>.tar.gz"}` — pulihkan file dari arsip, lalu reload dnsdist + apply RTBH. Bila DB ikut dipulihkan, restart dashboard. |
+
+## Format file yang ditulis dashboard
+
+### `/etc/dnsdist/acl.conf`
+
+```lua
+-- acl.conf -- ditulis dashboard Cegatan. Jangan edit manual.
+-- Kebijakan: subnet di luar daftar ini DITOLAK oleh dnsdist.
+addACL("10.1.1.0/24") -- pelanggan: kantor pusat
+addACL("192.168.122.0/24") -- internal: lab
+```
+
+Hanya entri `enabled=1` yang ditulis. Asumsi integrasi (subagent
+install): `dnsdist.conf` memuat file ini (`dofile` / `include`).
+
+### `/etc/dnsdist/whitelist.lua`
+
+```lua
+-- whitelist.lua -- ditulis dashboard Cegatan. Jangan edit manual.
+-- Whitelist selalu menang atas blacklist.
+whitelist = newSuffixMatchNode()
+whitelist:add("contoh-sehat.example")  -- alasan operator
+```
+
+Asumsi integrasi: `dnsdist.conf` memuat file ini dan memakai `whitelist`
+dalam aturan (mis. bila `whitelist:lookup(qname)` cocok → lewati cek
+blacklist). Entri kedaluwarsa tidak ditulis.
+
+### `/etc/bird/rtbh-sources/custom.conf`
+
+```bird
+-- custom.conf -- entri RTBH custom operator. Ditulis dashboard Cegatan.
+route 203.0.113.10/32 via 192.0.2.1 {
+    bgp_community.add((65001, 666));
+};  -- alasan operator (oleh admin)
+```
+
+Format community BIRD: `65001:666` (dashboard) → `(65001, 666)` (file).
+File ini digabung dengan lapis `kominfo.conf` + `domains-isp.conf` oleh
+`rtbh-merge` menjadi `/etc/bird/kominfo_blackhole.conf`.
+
+### `/etc/cegatan/custom-sources.json`
+
+```json
+{"sources": [{"id": 1, "name": "uji-sumber",
+  "url": "https://example.com/list.txt", "format": "plain",
+  "enabled": 1, "last_run": null, "last_status": null}]}
+```
+
+Sumber khusus `manual` (input domain langsung operator, tanpa URL)
+tidak tinggal di DB, tapi entrinya ditambahkan ke file ini (bila
+`lists/custom/manual.txt` ada) agar merge selalu menyertakannya:
+
+```json
+{"id": 0, "name": "manual", "url": null, "format": "plain",
+ "kind": "manual", "enabled": 1, "last_run": null, "last_status": null}
+```
+
+### `/var/lib/cegatan/lists/custom/manual.txt`
+
+Satu domain per baris, sorted dedup — ditulis dashboard saat operator
+menambah/menghapus domain custom langsung. Dibaca merge setiap kali,
+jadi entri tidak hilang saat sync Kominfo berikutnya membangun ulang CDB.
+
+```
+phishing.example
+spam.example
+```
+
+## Asumsi reload/apply (PENTING — butuh keputusan di mesin target)
+
+Helper script milik subagent lain di `/opt/cegatan/scripts/` dipakai bila
+ada dan executable; bila belum ada, backend memakai fallback di bawah dan
+melaporkannya di field `reload`/`apply` pada respons:
+
+| Aksi | Helper (bila ada) | Fallback bila helper belum ada |
+|---|---|---|
+| Reload dnsdist (ACL/whitelist) | `reload-dnsdist` | `systemctl reload dnsdist` |
+| Terapkan RTBH custom | `rtbh-merge` (bangun `kominfo_blackhole.conf` gabungan + `birdc configure`) | `birdc configure` langsung + peringatan di `detail` bahwa file gabungan belum dibangun ulang |
+| Unduh sumber custom sekarang | `sync-custom <nama>` | HTTP 503 dengan pesan "helper belum tersedia" |
+
+## Kolektor statistik — yang dipakai & yang belum terverifikasi
+
+- **dnsdist**: GET `http://127.0.0.1:8083/jsonstat` dengan header
+  `X-Api-Key` bila `dnsdist.api_key` terisi. Bila `/jsonstat` tidak
+  dikenal versi dnsdist Debian 13, dicoba `/api/servers`. Endpoint yang
+  berhasil dipakai dilaporkan di `GET /summary` (`dnsdist_endpoint`).
+  **Belum terverifikasi di mesin target** — kunci counter yang dibaca
+  (`queries`, `rule-drop`, `cache-hits`, `latency-avg100`, …) diambil
+  defensif (`.get` + default 0); bila kunci berbeda, angka jadi 0 dan
+  perlu penyesuaian setelah melihat isi `/jsonstat` asli.
+- **Unbound**: `unbound-control stats` (parse `key=value`); kunci yang
+  dipakai: `total.num.queries`, `total.num.cachehits`,
+  `total.num.cachemiss`, `total.num.recursereplies`,
+  `total.num.prefetch`, `total.num.expired`, `total.num.servfail`,
+  `total.requestlist.avg/max`, `total.recursion.time.avg`.
+- **BIRD**: `birdc show protocols` (status sesi BGP) +
+  `birdc show route table rtbh4 count` (jumlah route RTBH terpasang).
+  Nama tabel diasumsikan `rtbh4` (sesuai blueprint); bila di mesin
+  target tabel bernama lain, sesuaikan di `lib/collectors.py`.
+- **Sistem**: `/proc/loadavg`, `/proc/meminfo`, `/proc/uptime`,
+  `shutil.disk_usage("/")`; service via `systemctl is-active`.
+- **Sync**: laporan run JSON di `sync_runs_dir`
+  (`<nama>-<timestamp>.json`); dibaca apa adanya, tidak diparse ulang.
+- **Top domain / top klien** di `/live` butuh log per query dnsdist —
+  belum diaktifkan; endpoint mengembalikan list kosong + penjelasan,
+  bukan data karangan.
+
+## /metrics (Prometheus)
+
+`GET /metrics` — teks Prometheus, tanpa login, dibatasi allowlist
+`[metrics]` (default hanya localhost). Metrik yang diekspos HANYA agregat:
+
+- `cegatan_dns_queries_total{component="dnsdist"}` (counter)
+- `cegatan_dns_blocked_total`, `cegatan_dns_allowed_total`
+- `cegatan_dns_cache_hits_total`, `cegatan_dns_recursed_total`,
+  `cegatan_dns_servfail_total`
+- `cegatan_dnsdist_up`, `cegatan_unbound_up`, `cegatan_bird_up`,
+  `cegatan_bgp_established`, `cegatan_rtbh_routes` (gauge; -1 bila tak terbaca)
+- `cegatan_cdb_entries{source="kominfo"}`, `cegatan_sync_age_seconds`
+- `cegatan_system_load1`, `cegatan_system_mem_used_pct`,
+  `cegatan_system_disk_used_pct`
+
+Label HANYA dimensi kecil/stabil (`component`, `source`). **Nama domain
+dan IP klien tidak pernah jadi label.** Contoh scrape config tersedia di
+`GET /api/v1/metrics-status`.
+
+## Skema DB (`schema.sql`)
+
+Tabel: `users`, `sessions`, `acl`, `whitelist`, `rtbh_custom`,
+`blacklist_sources`, `audit_log`, `sync_runs`, `stats_minute`.
+Lihat `schema.sql` untuk definisi lengkap. Audit log tidak bisa dihapus
+dari dashboard (tidak ada endpoint hapus).
+
+## Halaman & static
+
+- `/` → `dashboard/templates/index.html` (milik subagent frontend; bila
+  belum ada, backend menyajikan halaman fallback minimal).
+- `/static/*` → `dashboard/static/*` (CSS/JS/logo milik subagent frontend).
