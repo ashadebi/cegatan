@@ -157,7 +157,8 @@ def get_user(conn, username):
 
 def list_users(conn):
     rows = conn.execute(
-        "SELECT id, username, role, created_at FROM users ORDER BY username"
+        "SELECT id, username, role, created_at, last_login FROM users"
+        " ORDER BY username"
     ).fetchall()
     return [dict(r) for r in rows]
 
@@ -236,11 +237,14 @@ def record_login_failure(conn, ip, username):
 
 
 def record_login_success(conn, ip, username):
-    """Hapus penghitung gagal setelah login berhasil."""
+    """Hapus penghitung gagal + catat waktu login terakhir (halaman Sistem)."""
     try:
         conn.execute(
             "DELETE FROM login_attempts WHERE ip = ? AND username = ?",
             (ip or "", username or ""))
+        conn.execute(
+            "UPDATE users SET last_login = ? WHERE username = ?",
+            (now_iso(), username or ""))
         conn.commit()
     except Exception:
         try:

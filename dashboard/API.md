@@ -163,13 +163,13 @@ server.
 
 | Method | Path | Peran | Keterangan |
 |---|---|---|---|
-| GET | `/api/v1/summary` | login | Status layanan, QPS, rasio blokir, sync terakhir, sesi BGP; sekaligus menyimpan agregat menit ini |
-| GET | `/api/v1/live` | login | QPS, blocked/allowed, cache hit ratio, latensi, riwayat 60 menit. `top_blocked_domains`/`top_clients` kosong bila log per query belum diaktifkan (dijelaskan di `top_domains_note`) |
-| GET | `/api/v1/stats/dns?minutes=60` | login | Lalu lintas, penegakan, rekursi, kode respons, kinerja + riwayat agregat |
+| GET | `/api/v1/summary` | login | Status layanan (+`since`), QPS, rasio blokir (fraksi), `total_queries`, `blocked`, sync terakhir, sesi BGP (`bird.rtbh_routes`); sekaligus menyimpan agregat menit ini |
+| GET | `/api/v1/live` | login | QPS (angka `qps` + `blocked_qps`), blocked/allowed, `blocked_ratio` (fraksi 0-1), cache hit ratio (fraksi), `latency_avg_us` (mikrodetik; p95/p99 tidak tersedia), riwayat 60 menit, services, bird, last_sync. `top_blocked_domains`/`top_clients`/`top_domains`/`recent_blocked` dari agregat dnstap (jendela 60 menit); bila log per query belum aktif, list kosong + penjelasan di `top_domains_note` |
+| GET | `/api/v1/stats/dns?minutes=60` | login | Lalu lintas (`total`,`qps`,`udp`=total-tcp-tls-doh,`tcp`,`tls`,`dot`=tls,`doh`; per tipe query tidak tersedia — lihat `traffic.note`), penegakan (`blocked`,`allowed`,`acl_refused`), rekursi (`recursive`/`recursed`,`cache_hits`,`cache_hit_ratio` fraksi,`avg_time_ms`,`expired`), hasil (`rcodes`={SERVFAIL,NXDOMAIN}), kinerja (`avg_latency_ms`,`queue`=requestlist.avg,`load`,`memory_bytes`,`cache_size`; p95/`unbound_connections` tidak tersedia) + riwayat agregat |
 | GET | `/api/v1/blacklist?q=<domain>` | login | Status SATU file efektif `trustpositif.cdb` (merge Kominfo + custom) + daftar custom (`lists/custom-domains.txt`): ada/tidak, ukuran, mtime, jumlah record; bila `q` diisi: lookup suffix-aware `cdb -q` + cek daftar custom + status whitelist + asal domain (`sources`); plus riwayat sync + field `sync_status` (status sync slave Kominfo dari `sync-status.json`, lihat "Blacklist — status sync slave Kominfo" di bawah) + field `merge` (manifest merge) + field `sources_info` (info file per sumber) |
 | GET | `/api/v1/metrics-status` | login | Status exporter (`exporters`: dnsdist/unbound/bird/dashboard, masing-masing `name`/`url`/`status` "up"/"down") + status komponen + contoh scrape config Prometheus |
 | POST | `/api/v1/metrics-status` | login | Body `{"action":"test","exporter":"dnsdist\|unbound\|bird\|dashboard"}` → uji exporter dari sisi server, jawab `{"ok","exporter","detail"}` |
-| GET/POST | `/api/v1/dns-test` | login | Body/query `{"domain"}` → `dig @127.0.0.1 <domain>` (timeout 5 dtk) + cek `cdb -q` + deteksi jawaban sinkhole `lamanlabuh.aduankonten.id` |
+| GET/POST | `/api/v1/dns-test` | login | Body/query `{"domain","type":"A"}` → `dig @127.0.0.1 <domain> <type>` (timeout 5 dtk) + cek `cdb -q` + deteksi jawaban sinkhole `lamanlabuh.aduankonten.id` → `{"blocked","answer","answers","rcode","latency_ms","source","blocked_main","blocked_custom","sinkhole_answer","dig_rc","dig_error"}` |
 | GET | `/api/v1/logs?kind=dnsdist|unbound|bird|sync|audit&n=100` | login (`audit` → operator/admin) | `journalctl -u <service>` / laporan sync JSON / audit log (filter `user`, `action`, `from`, `to`, `offset`) |
 
 ### ACL — Klien dan ACL (tulis)
@@ -467,14 +467,51 @@ audit.
 
 | Method | Path | Peran | Keterangan |
 |---|---|---|---|
-| GET | `/api/v1/system` | login | Status service, resource, daftar backup; `users` hanya bila admin |
+| GET | `/api/v1/system` | login | `hostname`, status service (+`since`), resource (`system`: load1/5/15, mem_total/used, uptime_seconds, disk), daftar backup; `users` hanya bila admin |
 | POST | `/api/v1/system/users` | admin | `{"username","password","role":"penampil\|operator\|admin"}` (password ≥ 8 karakter) |
 | DELETE | `/api/v1/system/users/{username}` | admin | Tidak bisa hapus diri sendiri / admin terakhir |
 | POST | `/api/v1/system/backup` | operator | Arsip `tar.gz` (config + ACL + whitelist + RTBH + custom-sources + DB) ke `backup_dir`; jawab JSON `{"file","path","size","files"}` |
 | GET | `/api/v1/system/backup?file=<nama>.tar.gz` | operator | UNDUH tarball yang dibuat POST di atas (respons berkas `application/gzip`, bukan JSON; nama file harus polos, tanpa `/` atau `..`) |
 | POST | `/api/v1/system/rollback` | admin | Body `{"file":"cegatan-backup-<stamp>.tar.gz"}` — pulihkan file dari arsip, lalu reload dnsdist + apply RTBH. Bila DB ikut dipulihkan, restart dashboard. |
 
+### Pengaturan — Halaman Labuh (sinkhole)
+
+| Method | Path | Peran | Keterangan |
+|---|---|---|---|
+| GET | `/api/v1/settings/sinkhole` | login | Nilai aktif: `mode` (`cname`/`ip`), `target`, `updated_at`, `updated_by`, `file`, `file_present`, `applied` (True bila file turunan yang dibaca dnsdist sudah cocok dengan config), `default_mode`, `default_target` |
+| PUT | `/api/v1/settings/sinkhole` | admin | Body `{"mode":"cname"\|"ip","target":"..."}`. Validasi: CNAME harus domain valid; IP harus IPv4. Peringatan (tidak memblokir): CNAME yang tidak bisa di-resolve Unbound, IP bukan privat. Langkah backend: tulis `[sinkhole]` di cegatan.conf → tulis file turunan → reload dnsdist → verifikasi via `dig pornhub.com A @127.0.0.1`. Respons: nilai baru + `applied`, `reload_ok`, `reload_detail`, `verified`, `verify_detail`, `warnings`. Perubahan dicatat di audit log (`settings.sinkhole-update`, sebelum → sesudah). |
+
+Sumber kebenaran tunggal: bagian `[sinkhole]` di `/etc/cegatan/cegatan.conf`
+(`target`, `mode`, `updated_at`, `updated_by`). File turunan
+`/etc/dnsdist/sinkhole-target` diturunkan dari nilai itu dan dibaca
+`dnsdist.conf` (Lua `readSinkhole()`) saat load/reload; bila file tidak
+ada / tidak bisa diparse, dnsdist fallback ke CNAME
+`lamanlabuh.aduankonten.id` (perilaku lama). Mode `ip`: domain terblokir
+dijawab langsung A record IP target; query AAAA dijawab NODATA (tidak
+ada padanan IPv6). `dns-test` (`sinkhole_hit`) dan `blacklist`
+(`sinkhole`, `sinkhole_mode`) memakai target AKTIF, bukan konstanta lama.
+
 ## Format file yang ditulis dashboard
+
+### `/etc/dnsdist/sinkhole-target`
+
+Satu baris, ditulis dashboard dari `[sinkhole]` di cegatan.conf setiap
+perubahan Halaman Labuh (atomik, mode 644 — harus bisa dibaca user
+`_dnsdist` saat dnsdist load/reload):
+
+```
+cname lamanlabuh.aduankonten.id
+```
+
+atau
+
+```
+ip 10.1.1.10
+```
+
+Jangan edit manual — edit lewat dashboard (menu Pengaturan) agar config
+dan file tetap sinkron. Bila file dihapus, dnsdist memakai fallback
+CNAME `lamanlabuh.aduankonten.id` sampai setting disimpan ulang.
 
 ### `/etc/dnsdist/acl.conf`
 
@@ -550,9 +587,23 @@ melaporkannya di field `reload`/`apply` pada respons:
 
 | Aksi | Helper (bila ada) | Fallback bila helper belum ada |
 |---|---|---|
-| Reload dnsdist (ACL/whitelist) | `reload-dnsdist` | `systemctl reload dnsdist` |
+| Reload dnsdist (ACL/whitelist) | `reload-dnsdist` | `systemctl restart dnsdist` |
+| Reload dnsdist (ganti Halaman Labuh) | `reload-dnsdist` (sama) + verifikasi jawaban via `dig` di API | `systemctl restart dnsdist` + verifikasi via `dig` |
 | Terapkan RTBH custom | `rtbh-merge` (bangun `kominfo_blackhole.conf` gabungan + `birdc configure`) | `birdc configure` langsung + peringatan di `detail` bahwa file gabungan belum dibangun ulang |
 | Unduh sumber custom sekarang | `sync-custom <nama>` | HTTP 503 dengan pesan "helper belum tersedia" |
+
+`reload-dnsdist` MEMBUTUHKAN sudoers + shim yang mengizinkan
+`systemctl restart dnsdist` (dipasang install.sh). Alasannya: dnsdist
+1.7.3 dengan `--supervised` MATI bila menerima SIGHUP (dibuktikan
+5 Des 2026: `systemctl reload` rc=0 tapi proses "killed, signal=HUP",
+DNS mati — terjadi dengan config lama maupun baru). Unit dnsdist bawaan
+Debian memang TIDAK punya ExecReload, dan JANGAN ditambahkan (ExecReload
++ SIGHUP = membunuh dnsdist). Karena itu "reload" dilakukan sebagai
+restart singkat (~2 detik, dapat diterima di mesin testing); ExecStartPre
+(`--check-config`) ikut jalan saat start, jadi config rusak tidak membuat
+service start. Bila restart gagal, API melaporkan `reload_ok: false` +
+detail, dan setting ditandai belum diterapkan sampai restart + verifikasi
+dig berhasil.
 
 ## Kolektor statistik — yang dipakai & yang belum terverifikasi
 
@@ -577,9 +628,10 @@ melaporkannya di field `reload`/`apply` pada respons:
   `shutil.disk_usage("/")`; service via `systemctl is-active`.
 - **Sync**: laporan run JSON di `sync_runs_dir`
   (`<nama>-<timestamp>.json`); dibaca apa adanya, tidak diparse ulang.
-- **Top domain / top klien** di `/live` butuh log per query dnsdist —
-  belum diaktifkan; endpoint mengembalikan list kosong + penjelasan,
-  bukan data karangan.
+- **Top domain / top klien** di `/live` dibaca dari agregat log per query
+  (dnstap; file `dnstap_aggregates`, ditulis `cegatan-dnstap-collector` tiap
+  30 detik, jendela 60 menit). Bila file belum ada atau basi (>5 menit),
+  endpoint mengembalikan list kosong + penjelasan, bukan data karangan.
 
 ## /metrics (Prometheus)
 

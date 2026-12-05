@@ -88,6 +88,17 @@ DEFAULTS = {
         "default_community": "65001:666",
         "sinkhole_ips": "139.255.196.196,182.23.79.195",
     },
+    "sinkhole": {
+        # Halaman Labuh (sinkhole) untuk domain terblokir — diubah dari
+        # dashboard (menu Pengaturan; hanya admin). target/mode adalah
+        # nilai yang berlaku; file adalah turunan satu baris yang dibaca
+        # dnsdist.conf ("cname <domain>" / "ip <ipv4>").
+        "file": "/etc/dnsdist/sinkhole-target",
+        "target": "lamanlabuh.aduankonten.id",
+        "mode": "cname",
+        "updated_at": "",
+        "updated_by": "",
+    },
 }
 
 
@@ -153,6 +164,12 @@ def _ensure_extra_schema(conn):
             if "last_seen_at" not in cols:
                 conn.execute(
                     "ALTER TABLE sessions ADD COLUMN last_seen_at TEXT")
+        # Kolom last_login di users (ditampilkan halaman Sistem; dulu
+        # tidak ada kolomnya sehingga "Login terakhir" selalu "—").
+        ucols = {r[1] for r in conn.execute(
+            "PRAGMA table_info(users)").fetchall()}
+        if ucols and "last_login" not in ucols:
+            conn.execute("ALTER TABLE users ADD COLUMN last_login TEXT")
         conn.execute(
             "CREATE TABLE IF NOT EXISTS login_attempts ("
             " ip TEXT NOT NULL, username TEXT NOT NULL,"

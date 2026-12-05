@@ -42,6 +42,10 @@ rtbh_domains_isp = /etc/bird/rtbh-sources/domains-isp.conf
 rtbh_merged = /etc/bird/kominfo_blackhole.conf
 custom_sources = /etc/cegatan/custom-sources.json
 cdb_main = /var/lib/dnsdist/trustpositif.cdb
+# Agregat log per query (dnstap; ditulis cegatan-dnstap-collector, dibaca
+# dashboard untuk menu Live Monitor). Bila file tidak ada/basi, dashboard
+# menampilkan penjelasan, bukan data karangan.
+dnstap_aggregates = /var/lib/cegatan/dnstap/aggregates.json
 # SATU file efektif: tidak ada lagi CDB custom terpisah. Semua domain
 # (Kominfo + custom) digabung merge-blacklist.sh ke cdb_main.
 # lists_dir: daftar domain per sumber (satu file per sumber) --
@@ -235,3 +239,21 @@ relay_ssh_key = /etc/cegatan/relay_ssh_key
 # jumlah domain turun lebih dari ambang ini dibanding merge sebelumnya.
 [merge]
 drop_threshold_pct = 20
+
+# -------------------------------------------------------------- sinkhole
+# Halaman Labuh (sinkhole) untuk domain terblokir — diubah dari dashboard
+# (menu Pengaturan; hanya admin). target + mode disimpan DI SINI dan
+# diturunkan dashboard ke file turunan di bawah (satu baris:
+# "cname <domain>" atau "ip <ipv4>") yang dibaca dnsdist.conf saat
+# load/reload. updated_at/updated_by diisi dashboard tiap perubahan.
+#   mode cname: domain terblokir dijawab CNAME ke target (target harus
+#     bisa di-resolve Unbound ke IP halaman landing).
+#   mode ip: domain terblokir dijawab langsung A record IP target
+#     (untuk landing page di network sendiri; query AAAA dijawab NODATA).
+# file: path file turunan (ditulis dashboard, dibaca _dnsdist; mode 644).
+[sinkhole]
+file = /etc/dnsdist/sinkhole-target
+target = lamanlabuh.aduankonten.id
+mode = cname
+updated_at =
+updated_by =

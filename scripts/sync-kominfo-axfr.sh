@@ -62,6 +62,9 @@
 #     appliance_host   host/IP appliance (WAJIB diisi installer, tanpa default)
 #     appliance_user   root
 #     appliance_ssh_key path key SSH ke appliance (kosong = key default)
+#     appliance_ssh_port port SSH appliance (default 22; WAJIB 2282 bila
+#                      sshd appliance hanya listen 2282 — mode sync
+#                      langsung dari appliance memakai self-SSH)
 #     appliance_ssh_target target ssh lengkap (kosong = user@appliance_host)
 #     known_hosts_file /etc/cegatan/known_hosts (WAJIB ada, berisi
 #                      fingerprint host slave/appliance yang terverifikasi
@@ -228,6 +231,7 @@ SSH_TARGET="$(cfg_get relay slave_ssh_target "")"
 APPLIANCE_HOST="$(cfg_get relay appliance_host "")"
 APPLIANCE_USER="$(cfg_get relay appliance_user root)"
 APPLIANCE_SSH_KEY="$(cfg_get relay appliance_ssh_key "")"
+APPLIANCE_SSH_PORT="$(cfg_get relay appliance_ssh_port 22)"
 APPLIANCE_TARGET="$(cfg_get relay appliance_ssh_target "")"
 [ -z "$APPLIANCE_TARGET" ] && APPLIANCE_TARGET="$APPLIANCE_USER@$APPLIANCE_HOST"
 APPLIANCE_DOMAINS="$(cfg_get relay appliance_domains_file /var/lib/cegatan/lists/kominfo-domains.txt)"
@@ -280,6 +284,11 @@ case "$SLAVE_SSH_PORT" in
     *[!0-9]*|0) die "[relay] slave_ssh_port bukan angka port sah: $SLAVE_SSH_PORT" ;;
     *) [ "$SLAVE_SSH_PORT" -gt 65535 ] && die "[relay] slave_ssh_port di luar rentang 1-65535: $SLAVE_SSH_PORT" ;;
 esac
+case "$APPLIANCE_SSH_PORT" in
+    '') ;;
+    *[!0-9]*|0) die "[relay] appliance_ssh_port bukan angka port sah: $APPLIANCE_SSH_PORT" ;;
+    *) [ "$APPLIANCE_SSH_PORT" -gt 65535 ] && die "[relay] appliance_ssh_port di luar rentang 1-65535: $APPLIANCE_SSH_PORT" ;;
+esac
 validate_ssh_target "$SSH_TARGET" "slave_ssh_target"
 # Target appliance "user@" (host kosong) dilewati di sini — langkah 4
 # yang gagal dengan pesan "[relay] appliance_host kosong".
@@ -290,16 +299,27 @@ case "$APPLIANCE_TARGET" in *@) ;; *) validate_ssh_target "$APPLIANCE_TARGET" "a
 # kembalikan ke accept-new). File wajib ada: gagal tertutup dengan pesan
 # jelas bila belum diisi, supaya MITM koneksi pertama tidak mungkin.
 [ -f "$KNOWN_HOSTS" ] || die "[relay] known_hosts tidak ada: $KNOWN_HOSTS — isi dulu dengan fingerprint host slave/appliance yang terverifikasi (mis. ssh-keyscan + cocokkan dengan operator), atau arahkan [relay] known_hosts_file ke berkas known_hosts yang sudah terverifikasi"
-SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=30 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS")
+# (5 Des 2026) Slave OpenSSH 6.0p1 hanya dukung tanda tangan ssh-rsa
+# (SHA-1); client modern menonaktifkannya secara default, jadi SSH ke
+# slave WAJIB +ssh-rsa (terbukti: tanpa opsi ini "no mutual signature
+# algorithm"). Opsi ini HANYA untuk koneksi slave — koneksi appliance
+# (self-SSH, Debian 12) tidak membutuhkannya.
+SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=30 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS" -o PubkeyAcceptedKeyTypes=+ssh-rsa)
 [ -n "$SLAVE_SSH_KEY" ] && SSH_OPTS+=(-i "$SLAVE_SSH_KEY")
 [ -n "$SLAVE_SSH_PORT" ] && SSH_OPTS+=(-p "$SLAVE_SSH_PORT")
-SCP_OPTS=(-O -o BatchMode=yes -o ConnectTimeout=30 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS")
+SCP_OPTS=(-O -o BatchMode=yes -o ConnectTimeout=30 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS" -o PubkeyAcceptedKeyTypes=+ssh-rsa)
 [ -n "$SLAVE_SSH_KEY" ] && SCP_OPTS+=(-i "$SLAVE_SSH_KEY")
 [ -n "$SLAVE_SSH_PORT" ] && SCP_OPTS+=(-P "$SLAVE_SSH_PORT")
+# (5 Des 2026) BUG DIPERBAIKI: appliance_ssh_port TIDAK PERNAH dibaca
+# sebelumnya — APPL_*_OPTS selalu tanpa -p/-P sehingga self-SSH ke
+# appliance gagal bila sshd appliance bukan di port 22 (mesin baru
+# hanya listen 2282). Kini dibaca dari [relay] appliance_ssh_port.
 APPL_SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=30 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS")
 [ -n "$APPLIANCE_SSH_KEY" ] && APPL_SSH_OPTS+=(-i "$APPLIANCE_SSH_KEY")
+[ -n "$APPLIANCE_SSH_PORT" ] && APPL_SSH_OPTS+=(-p "$APPLIANCE_SSH_PORT")
 APPL_SCP_OPTS=(-O -o BatchMode=yes -o ConnectTimeout=30 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS")
 [ -n "$APPLIANCE_SSH_KEY" ] && APPL_SCP_OPTS+=(-i "$APPLIANCE_SSH_KEY")
+[ -n "$APPLIANCE_SSH_PORT" ] && APPL_SCP_OPTS+=(-P "$APPLIANCE_SSH_PORT")
 
 TMPDIR_WORK="$(mktemp -d "$WORK_DIR/.axfr-tmp.XXXXXX")"
 # (cleanup TMPDIR_WORK dilakukan on_exit di bawah — satu trap EXIT saja,
@@ -410,6 +430,29 @@ if ! timeout 1800 ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "dig +tcp axfr +time=60 +tr
     log "ssh dig axfr gagal: $(head -c 500 "$TMPDIR_WORK/ssh-axfr.err")"
     fail "AXFR gagal: dig +tcp axfr di slave $SLAVE_HOST gagal dijalankan"
 fi
+# (5 Des 2026) TUNGGU file zone SELESAI ditulis di slave SEBELUM scp.
+# Terbukti di sync pertama mesin baru: SSH untuk dig kembali SEBELUM
+# dig selesai menulis (dig tetap jalan di slave ~7 menit untuk 1,7 GB),
+# sehingga scp mengunduh file yang masih tumbuh lalu gagal "Broken pipe".
+# File zone lengkap SELALU diakhiri trailer ";; XFR size: N records"
+# oleh dig — poll trailer ini di slave (tiap 15 dtk, maks 20 mnt).
+# Bila dig sudah tidak jalan tapi trailer belum ada -> AXFR gagal,
+# gagal cepat tanpa menunggu 20 menit.
+log "menunggu file zone selesai ditulis di slave (cek trailer XFR size)"
+TRAILER_OK=false
+for _try in $(seq 1 80); do
+    if timeout 60 ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "grep -q 'XFR size:' $REMOTE_ZONE" 2>/dev/null; then
+        TRAILER_OK=true
+        log "file zone lengkap di slave (trailer XFR size ditemukan)"
+        break
+    fi
+    if ! timeout 60 ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "pgrep -x dig >/dev/null" 2>/dev/null; then
+        fail "dig AXFR di slave sudah berhenti tapi file zone tidak lengkap (trailer XFR size tidak ada) — AXFR gagal di slave, cek $REMOTE_ZONE"
+    fi
+    [ "$_try" -eq 80 ] && fail "file zone di slave tidak lengkap setelah 20 menit menunggu (trailer XFR size tidak ditemukan)"
+    sleep 15
+done
+[ "$TRAILER_OK" = true ] || fail "file zone di slave tidak lengkap (trailer XFR size tidak ditemukan)"
 if ! timeout 1800 scp "${SCP_OPTS[@]}" "$SSH_TARGET:$REMOTE_ZONE" "$ZONE_NEW" 2>"$TMPDIR_WORK/scp.err"; then
     log "scp zone gagal: $(head -c 500 "$TMPDIR_WORK/scp.err")"
     fail "AXFR gagal: scp file zone dari slave $SLAVE_HOST gagal"

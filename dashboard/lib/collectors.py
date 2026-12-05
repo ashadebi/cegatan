@@ -117,6 +117,7 @@ def _normalize_dnsdist(data, endpoint):
             blocked += int(data[key])
     cache_hits = _num(data, "cache-hits", "cache_hits")
     servfail = _num(data, "servfail-responses", "servfail")
+    acl_drops = _num(data, "acl-drops")
     return {
         "status": "ok",
         "endpoint": endpoint,
@@ -125,6 +126,7 @@ def _normalize_dnsdist(data, endpoint):
         "allowed": max(total - blocked, 0),
         "cache_hits": cache_hits,
         "servfail": servfail,
+        "acl_drops": acl_drops,
         "latency_avg_us": _num(data, "latency-avg100", "latency_avg100"),
         "tcp_queries": _num(data, "tcp-queries"),
         "tls_queries": _num(data, "tls-queries"),
@@ -136,7 +138,15 @@ def _normalize_dnsdist(data, endpoint):
 # ---------------------------------------------------------------- Unbound
 def unbound_stats(config):
     ctl = config.get("unbound", "control", "unbound-control")
-    rc, out, err = _run([ctl, "stats"], timeout=10)
+    # PENTING: pakai "stats_noreset", BUKAN "stats". "stats" MERESET
+    # counter Unbound setiap kali dibaca (terbukti 5 Des 2026: panggilan
+    # ke-2 langsung sesudah panggilan ke-1 mengembalikan 0), sehingga
+    # setiap endpoint dashboard (live, stats, summary) yang memanggil
+    # collect_all mendapat potongan counter yang berbeda -- angka rekursi
+    # dan cache_hit_ratio berfluktuasi / sering 0. "stats_noreset"
+    # mengembalikan counter KUMULATIF sejak Unbound jalan (stabil dan
+    # konsisten antar endpoint).
+    rc, out, err = _run([ctl, "stats_noreset"], timeout=10)
     if rc != 0:
         return {"status": "unavailable", "error": (err or out or "rc=%d" % rc).strip()}
     kv = {}
@@ -199,12 +209,23 @@ def bird_status(config):
         else:
             m2 = re.search(r"(\d+)\s+routes?", out2)
             routes = int(m2.group(1)) if m2 else None
+    # AS lokal (kartu Sesi BGP di Ringkasan membaca bird.local_as):
+    # dari "Local AS:" di "birdc show protocols all". Bila gagal,
+    # None (frontend tampil "—"). Shim birdc sudah mengizinkan
+    # "show protocols all" (pola " show protocols " cocok).
+    local_as = None
+    rc3, out3, _ = _run([ctl, "show", "protocols", "all"], timeout=10)
+    if rc3 == 0:
+        m3 = re.search(r"Local AS:\s*(\d+)", out3)
+        if m3:
+            local_as = int(m3.group(1))
     return {
         "status": "ok",
         "sessions": sessions,
         "bgp": bgp,
         "bgp_established": established,
         "rtbh_routes": routes,
+        "local_as": local_as,
         "rtbh_count_error": None if routes is not None else (err2 or out2 or "").strip(),
     }
 
@@ -252,11 +273,28 @@ def system_stats():
 
 def service_status(name):
     """Status systemd satu service; bila systemctl tidak ada -> unavailable."""
-    rc, out, err = _run(["systemctl", "is-active", name], timeout=5)
+    # JANGAN pakai "systemctl" polos: PATH proses dashboard menaruh
+    # /opt/cegatan/bin di depan, dan shim di sana HANYA mengizinkan
+    # "reload dnsdist" -- "is-active" ditolak (stdout kosong, rc=1)
+    # sehingga status jadi "" dan frontend menampilkan "Tidak diketahui".
+    # /usr/bin/systemctl is-active bersifat read-only dan jalan sebagai
+    # user cegatan tanpa sudo (terverifikasi).
+    rc, out, err = _run(["/usr/bin/systemctl", "is-active", name], timeout=5)
     if rc == -1:
         return {"name": name, "status": "unavailable", "error": err}
     state = out.strip()
-    return {"name": name, "status": "active" if state == "active" else state}
+    if not state:
+        return {"name": name, "status": "unavailable",
+                "error": (err or "systemctl tanpa output").strip()}
+    # Waktu service mulai aktif (kolom "Sejak" halaman Sistem).
+    since = ""
+    rc2, out2, _ = _run(
+        ["/usr/bin/systemctl", "show", name, "-p",
+         "ActiveEnterTimestamp", "--value"], timeout=5)
+    if rc2 == 0:
+        since = out2.strip()
+    return {"name": name, "status": "active" if state == "active" else state,
+            "since": since}
 
 
 # ---------------------------------------------------------------- Sync runs
@@ -298,6 +336,11 @@ def collect_all(config, conn=None):
             "dnsdist": service_status("dnsdist"),
             "unbound": service_status("unbound"),
             "bird": service_status("bird"),
+            # Dashboard sendiri: collect_all jalan DI proses dashboard,
+            # jadi bila fungsi ini terpanggil, dashboard sedang aktif.
+            # (Dulu kunci ini tidak ada -> frontend menampilkan
+            # "Tidak diketahui" untuk Dashboard.)
+            "dashboard": service_status("cegatan-dashboard"),
         },
         "sync_runs": sync_runs(config, limit=5),
     }

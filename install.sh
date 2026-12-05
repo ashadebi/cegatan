@@ -437,12 +437,16 @@ else
     msg "cegatan.conf sudah ada -- dipertahankan (hanya api_key diisi bila kosong)"
 fi
 chown root:cegatan "$CEGATAN_CONF"
-chmod 640 "$CEGATAN_CONF"
+# Mode 660 (bukan 640): dashboard (user cegatan) HARUS bisa menulis
+# bagian [sinkhole] di file ini (menu Pengaturan -> Halaman Labuh).
+# Grup cegatan sudah bisa membaca secret di file ini; yang baru hanya
+# hak tulis grup untuk user dashboard itu sendiri (bukan others).
+chmod 660 "$CEGATAN_CONF"
 
 # ---------------------------------------------------------- deploy scripts
 msg "== Deploy scripts sync + merge =="
 for s in sync-kominfo-axfr.sh sync-domains-isp.sh rtbh-merge.sh \
-         sync-custom-blacklist.sh merge-blacklist.sh; do
+         sync-custom-blacklist.sh merge-blacklist.sh reload-dnsdist; do
     if [ -f "$SCRIPT_DIR/scripts/$s" ]; then
         cp "$SCRIPT_DIR/scripts/$s" "/opt/cegatan/scripts/$s"
         chmod 755 "/opt/cegatan/scripts/$s"
@@ -495,9 +499,21 @@ EOF
 chmod 644 /etc/systemd/system/bird.service.d/cegatan.conf
 # Drop-in dnsdist: batas file descriptor (log startup memperingatkan
 # kebutuhan >10053 fd, bawaan 4096).
+# SENGAJA TANPA ExecReload: dnsdist 1.7.3 dengan --supervised MATI bila
+# menerima SIGHUP (dibuktikan 5 Des 2026 di mesin baru: `systemctl
+# reload` rc=0 tapi proses "killed, signal=HUP", DNS mati; config lama
+# pun sama -- bukan salah config). Karena itu reload dilakukan dengan
+# `systemctl restart dnsdist` lewat helper scripts/reload-dnsdist
+# (sudoers + shim hanya mengizinkan "restart dnsdist"). JANGAN tambah
+# ExecReload ke sini: itu membuat `systemctl reload` membunuh dnsdist.
 mkdir -p /etc/systemd/system/dnsdist.service.d
 cat > /etc/systemd/system/dnsdist.service.d/cegatan.conf <<'EOF'
 # Cegatan: naikkan batas fd (dnsdist memperingatkan kebutuhan >10053).
+# JANGAN tambah RuntimeDirectory=dnsdist di sini: systemd menghapus
+# isi RuntimeDirectory saat service stop — socket dnstap
+# /run/dnsdist/dnstap.sock (dibuat collector, bukan dnsdist) ikut
+# terhapus tiap restart dnsdist, dan dnsdist tidak bisa connect lagi.
+# Direktori /run/dnsdist dibuat oleh cegatan-dnstap-collector sendiri.
 [Service]
 LimitNOFILE=65535
 EOF
@@ -742,8 +758,28 @@ ok "gate relay terpasang: /opt/cegatan/bin/cegatan-relay-gate"
 # ------------------------------------------------------- shim + sudoers
 # Dashboard jalan sebagai user cegatan dan memanggil birdc / unbound-control
 # / systemctl dengan nama polos. Shim di /opt/cegatan/bin (paling depan di
-# PATH service) hanya meneruskan perintah yang diizinkan, lalu sudo ke
-# biner asli. Perintah lain DITOLAK shim (exit 1) -- bukan sudo.
+# PATH service) hanya meneruskan perintah yang diizinkan.
+#
+# PENTING (ditemukan 5 Des 2026): shim birdc/unbound-control DULU memakai
+# sudo, tapi sudo TIDAK JALAN dari proses dashboard -- unit dashboard
+# memakai ProtectKernelTunables + ProtectHostname + RestrictAddressFamilies
+# + SystemCallFilter dan systemd 252 (Debian 12) otomatis menyalakan
+# NoNewPrivileges untuk proses itu (dibuktikan dengan bisect: tiga opsi
+# pertama masing-masing sendiri membuat NoNewPrivs: 1; SystemCallFilter
+# sendiri tidak, tapi + salah satu opsi namespace lain juga membuat 1;
+# NoNewPrivileges=no eksplisit tidak bisa menimpa).
+# Akibatnya sudo menolak ("no new privileges flag is set"), bird_status +
+# unbound_stats selalu "unavailable" dan dashboard menampilkan
+# "Tidak diketahui" untuk BIRD2, Sesi BGP, dan statistik Unbound.
+# Perbaikan dua lapis:
+#   1. Unit dashboard (systemd/cegatan-dashboard.service) TIDAK LAGI
+#      memakai keempat opsi di atas -- NoNewPrivileges hilang, sudo jalan
+#      lagi (termasuk shim systemctl untuk reload dnsdist).
+#   2. Shim birdc/unbound-control tetap dijalankan LANGSUNG (tanpa sudo)
+#      -- keduanya read-only -- dan akses diberikan lewat grup + izin
+#      file (lihat di bawah). Jadi statistik tetap jalan walau unit
+#      dijalankan di systemd yang masih memaksa NoNewPrivileges.
+# Shim tetap memvalidasi argumen, jadi perintah di luar daftar ditolak.
 msg "== Shim + sudoers dashboard =="
 BIRDC_BIN="$(command -v birdc || echo /usr/sbin/birdc)"
 UNBOUNDCTL_BIN="$(command -v unbound-control || echo /usr/sbin/unbound-control)"
@@ -752,9 +788,11 @@ SUDO_BIN="$(command -v sudo || echo /usr/bin/sudo)"
 cat > /opt/cegatan/bin/birdc <<EOF
 #!/bin/sh
 # Shim cegatan: hanya perintah BIRD yang dipakai dashboard.
+# Dijalankan LANGSUNG tanpa sudo (sudo terblokir NoNewPrivileges di
+# proses dashboard); akses socket via grup "bird" (lihat bawah).
 case " \$* " in
   *" show protocols "*|*" show route table rtbh4 count "*|*" configure "*)
-    exec $SUDO_BIN $BIRDC_BIN "\$@"
+    exec $BIRDC_BIN "\$@"
     ;;
 esac
 echo "cegatan-birdc: perintah tidak diizinkan: \$*" >&2
@@ -763,9 +801,14 @@ EOF
 cat > /opt/cegatan/bin/unbound-control <<EOF
 #!/bin/sh
 # Shim cegatan: hanya statistik Unbound.
+# Dijalankan LANGSUNG tanpa sudo (alasan sama seperti birdc); akses
+# sertifikat kontrol via grup "unbound" (lihat bawah).
+# Izinkan "stats_noreset" (dipakai collectors.unbound_stats -- "stats"
+# mereset counter tiap dibaca sehingga angka berfluktuasi) dan "stats"
+# (kompatibilitas).
 case " \$* " in
-  *" stats "*)
-    exec $SUDO_BIN $UNBOUNDCTL_BIN "\$@"
+  *" stats_noreset "*|*" stats "*)
+    exec $UNBOUNDCTL_BIN "\$@"
     ;;
 esac
 echo "cegatan-unbound-control: perintah tidak diizinkan: \$*" >&2
@@ -773,9 +816,15 @@ exit 1
 EOF
 cat > /opt/cegatan/bin/systemctl <<EOF
 #!/bin/sh
-# Shim cegatan: hanya reload dnsdist.
+# Shim cegatan: hanya restart dnsdist.
+# CATATAN (ditemukan 5 Des 2026): "reload dnsdist" SENGAJA TIDAK
+# diizinkan -- dnsdist 1.7.3 dengan --supervised MATI bila menerima
+# SIGHUP (proses "killed, signal=HUP", DNS mati; dibuktikan dengan
+# config lama maupun baru). Reload dilakukan sebagai restart singkat
+# (~2 dtk, dapat diterima di mesin testing) lewat helper
+# scripts/reload-dnsdist. JANGAN izinkan "reload" di sini.
 case " \$* " in
-  *" reload dnsdist "*)
+  *" restart dnsdist "*)
     exec $SUDO_BIN $SYSTEMCTL_BIN "\$@"
     ;;
 esac
@@ -786,12 +835,37 @@ chmod 755 /opt/cegatan/bin/birdc /opt/cegatan/bin/unbound-control /opt/cegatan/b
 cat > /etc/sudoers.d/cegatan-dashboard <<EOF
 # Cegatan: izinkan user dashboard menjalankan perintah tertentu sebagai root.
 # Dibuat install.sh. JANGAN tambah perintah tanpa meninjau shim di /opt/cegatan/bin.
-cegatan ALL=(root) NOPASSWD: $BIRDC_BIN show protocols, $BIRDC_BIN show route table rtbh4 count, $BIRDC_BIN configure, $UNBOUNDCTL_BIN stats, $SYSTEMCTL_BIN reload dnsdist
+cegatan ALL=(root) NOPASSWD: $BIRDC_BIN show protocols, $BIRDC_BIN show route table rtbh4 count, $BIRDC_BIN configure, $UNBOUNDCTL_BIN stats, $UNBOUNDCTL_BIN stats_noreset, $SYSTEMCTL_BIN restart dnsdist
 EOF
 chmod 440 /etc/sudoers.d/cegatan-dashboard
 visudo -cf /etc/sudoers.d/cegatan-dashboard >/dev/null \
     || die "validasi sudoers gagal -- periksa /etc/sudoers.d/cegatan-dashboard"
 ok "shim + sudoers terpasang (validasi visudo lolos)"
+
+# Akses langsung (tanpa sudo) untuk birdc/unbound-control dari user cegatan.
+# Shim di atas menjalankan biner asli langsung, jadi user cegatan butuh:
+#   - anggota grup "bird": socket /run/bird/bird.ctl mode 660 bird:bird
+#   - anggota grup "unbound": sertifikat kontrol mode 640 root:unbound
+# Tanpa ini bird_status + unbound_stats selalu "unavailable".
+msg "== Akses grup dashboard ke birdc/unbound-control =="
+if getent group bird >/dev/null 2>&1; then
+    usermod -a -G bird cegatan && ok "cegatan masuk grup bird"
+else
+    warn "grup bird tidak ada -- lewati (birdc tetap butuh sudo)"
+fi
+if getent group unbound >/dev/null 2>&1; then
+    usermod -a -G unbound cegatan && ok "cegatan masuk grup unbound"
+else
+    warn "grup unbound tidak ada -- lewati"
+fi
+for f in /etc/unbound/unbound_control.key /etc/unbound/unbound_control.pem \
+         /etc/unbound/unbound_server.pem; do
+    if [ -f "$f" ]; then
+        chgrp unbound "$f" 2>/dev/null || true
+        chmod 640 "$f" 2>/dev/null || true
+    fi
+done
+ok "izin sertifikat kontrol unbound disesuaikan (640 root:unbound bila ada)"
 
 # -------------------------------------------------------- validasi config
 msg "== Validasi config =="

@@ -7,7 +7,8 @@ CREATE TABLE IF NOT EXISTS users (
     username      TEXT NOT NULL UNIQUE,
     password_hash TEXT NOT NULL,          -- format: scrypt$<salt-hex>$<hash-hex>
     role          TEXT NOT NULL CHECK (role IN ('penampil','operator','admin')),
-    created_at    TEXT NOT NULL
+    created_at    TEXT NOT NULL,
+    last_login    TEXT                     -- ISO WIB login sukses terakhir (diisi record_login_success)
 );
 
 CREATE TABLE IF NOT EXISTS sessions (

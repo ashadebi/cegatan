@@ -133,8 +133,15 @@
   }
   function fmtInt(n) { return fmtNum(n); }
   function fmtPct(n, digits) {
+    // Kontrak: input adalah FRAKSI 0-1 (bukan persen 0-100).
+    // Semua rasio backend berupa fraksi: block_ratio (summary),
+    // cache_hit_ratio (unbound), blocked_ratio (live). Dulu fungsi ini
+    // TIDAK mengalikan 100, sehingga 0.99 tampil "1.0 %" (seharusnya
+    // "99.0 %") dan 0.05 tampil "0.1 %" (seharusnya "5.0 %").
+    // Penelepon yang punya persen 0-100 (mis. mem_used_pct) TIDAK
+    // boleh memakai fmtPct -- tampilkan langsung dengan " %".
     if (n === undefined || n === null || isNaN(Number(n))) return '—';
-    return Number(n).toFixed(digits === undefined ? 1 : digits) + ' %';
+    return (Number(n) * 100).toFixed(digits === undefined ? 1 : digits) + ' %';
   }
   function fmtQps(n) {
     if (n === undefined || n === null || isNaN(Number(n))) return '—';
@@ -184,6 +191,20 @@
     if (s < 86400) return Math.floor(s / 3600) + ' jam lalu';
     return Math.floor(s / 86400) + ' hari lalu';
   }
+  function fmtDuration(sec) {
+    // Detik -> "3 hari 4 jam 12 mnt" (untuk uptime_seconds backend).
+    if (sec === undefined || sec === null || isNaN(Number(sec))) return '—';
+    var s = Math.floor(Number(sec));
+    var d = Math.floor(s / 86400); s %= 86400;
+    var h = Math.floor(s / 3600); s %= 3600;
+    var m = Math.floor(s / 60); s %= 60;
+    var parts = [];
+    if (d) parts.push(d + ' hari');
+    if (h) parts.push(h + ' jam');
+    if (m) parts.push(m + ' mnt');
+    if (!parts.length) parts.push(s + ' dtk');
+    return parts.join(' ');
+  }
   function esc(s) {
     return String(s === undefined || s === null ? '' : s)
       .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -196,6 +217,6 @@
     asArray: asArray, asObject: asObject, pick: pick,
     fmtNum: fmtNum, fmtInt: fmtInt, fmtPct: fmtPct, fmtQps: fmtQps,
     fmtBytes: fmtBytes, fmtWIB: fmtWIB, fmtTimeOnly: fmtTimeOnly,
-    fmtAgo: fmtAgo, esc: esc
+    fmtAgo: fmtAgo, fmtDuration: fmtDuration, esc: esc
   };
 })(window);

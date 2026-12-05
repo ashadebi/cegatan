@@ -1,0 +1,25 @@
+# cegatan-dnstap-collector.service -- collector log per query (dnstap)
+#
+# Membaca log query/response dari dnsdist via socket Unix dnstap
+# (FrameStream), mengagregasi, dan menulis JSON untuk dashboard
+# (/var/lib/cegatan/dnstap/aggregates.json).
+# Script: /opt/cegatan/scripts/dnstap-collector.py (Python stdlib saja).
+# Unit ini sengaja minimal: jangan tambah hardening yang memblokir akses
+# socket /run/dnsdist/dnstap.sock atau tulis /var/lib/cegatan.
+
+[Unit]
+Description=Cegatan dnstap collector (log per query)
+After=network-online.target dnsdist.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/python3 /opt/cegatan/scripts/dnstap-collector.py
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

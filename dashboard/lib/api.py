@@ -12,9 +12,11 @@ File yang ditulis dashboard (atomik: temp + os.replace, mode 644):
 
 Reload/apply: helper di /opt/cegatan/scripts/ bila ada
 (reload-dnsdist, rtbh-merge, sync-custom); bila belum ada, fallback
-`systemctl reload dnsdist` / `birdc configure`. Lihat API.md.
+`systemctl restart dnsdist` / `birdc configure` (restart, BUKAN reload:
+SIGHUP membunuh dnsdist 1.7.3 --supervised). Lihat API.md.
 """
 
+import configparser
 import hashlib
 import ipaddress
 import json
@@ -23,6 +25,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -30,7 +33,7 @@ import tempfile
 import time
 import traceback
 import urllib.parse
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from . import auth, collectors
 from .audit import read_audit, write_audit
@@ -205,15 +208,17 @@ def _log_internal(ref, exc):
 
 
 # ---------------------------------------------------------------- util file
-def atomic_write(path, content):
-    """Tulis atomik (temp di direktori sama + os.replace), mode 644."""
+def atomic_write(path, content, mode=0o644):
+    """Tulis atomik (temp di direktori sama + os.replace).
+    mode: mode file hasil (default 644; penelepon yang menulis file
+    sensitif WAJIB mengisi mode eksplisit, mis. 0o640)."""
     directory = os.path.dirname(path) or "."
     os.makedirs(directory, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=".cegatan-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
-        os.chmod(tmp, 0o644)
+        os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -236,16 +241,21 @@ def _run(cmd, timeout=30):
 
 
 def reload_dnsdist(config):
-    """Reload dnsdist: helper script bila ada, else systemctl reload."""
+    """Reload dnsdist: helper script bila ada, else systemctl restart.
+    CATATAN (dibuktikan 5 Des 2026): `systemctl reload dnsdist`
+    (SIGHUP) MEMBUNUH dnsdist 1.7.3 --supervised ("killed, signal=HUP"),
+    jadi reload dilakukan sebagai restart singkat (~2 dtk). Helper
+    scripts/reload-dnsdist melakukan hal yang sama; fallback di sini
+    hanya bila helper belum ter-deploy."""
     scripts = config.get("paths", "scripts_dir", "/opt/cegatan/scripts")
     helper = os.path.join(scripts, "reload-dnsdist")
     if os.path.isfile(helper) and os.access(helper, os.X_OK):
-        rc, out, err = _run([helper], timeout=30)
+        rc, out, err = _run([helper], timeout=60)
         return rc == 0, ("helper reload-dnsdist: " + (out or err or "").strip())
-    rc, out, err = _run(["systemctl", "reload", "dnsdist"], timeout=30)
+    rc, out, err = _run(["systemctl", "restart", "dnsdist"], timeout=60)
     if rc == -1:
         return False, "systemctl tidak tersedia: %s" % err
-    return rc == 0, ("systemctl reload dnsdist rc=%d %s" % (rc, (out + err).strip()))
+    return rc == 0, ("systemctl restart dnsdist rc=%d %s" % (rc, (out + err).strip()))
 
 
 def rtbh_apply(config):
@@ -260,6 +270,210 @@ def rtbh_apply(config):
     detail = ("helper rtbh-merge BELUM tersedia; birdc configure rc=%d %s"
               % (rc, (out + err).strip()))
     return rc == 0, detail
+
+
+# -------------------------------------------------------------- sinkhole
+# Halaman Labuh (sinkhole) untuk domain terblokir — diubah dari dashboard
+# (menu Pengaturan; hanya admin).
+#
+# Sumber kebenaran TUNGGAL: bagian [sinkhole] di cegatan.conf
+# (target, mode, updated_at, updated_by). File turunan
+# /etc/dnsdist/sinkhole-target (satu baris "cname <domain>" / "ip <ipv4>")
+# ditulis dashboard dari nilai config itu dan dibaca dnsdist.conf saat
+# load/reload. Config dibaca FRESH dari disk di sini (bukan dari objek
+# Config yang dimuat sekali saat startup) agar perubahan yang baru
+# disimpan langsung terlihat tanpa restart dashboard.
+def _sinkhole_file_path(config):
+    return config.get("sinkhole", "file", "/etc/dnsdist/sinkhole-target")
+
+
+def _validate_sinkhole_value(mode, target):
+    """Validasi sepasang mode+target; kembalikan (mode, target) yang
+    sudah dinormalisasi, atau None bila tidak valid."""
+    mode = (mode or "").strip().lower()
+    target = (target or "").strip()
+    if mode == "ip":
+        try:
+            ip = ipaddress.ip_address(target)
+        except ValueError:
+            return None
+        if ip.version != 4:
+            return None
+        return ("ip", str(ip))
+    if mode == "cname":
+        try:
+            return ("cname", validate_domain(target))
+        except ApiError:
+            return None
+    return None
+
+
+def _read_sinkhole_config(config):
+    """Baca [sinkhole] dari file config di disk (fresh parse).
+    Nilai tidak valid / tidak ada -> fallback default aman
+    (cname lamanlabuh.aduankonten.id)."""
+    target = config.get("sinkhole", "target", SINKHOLE_DOMAIN)
+    mode = config.get("sinkhole", "mode", "cname")
+    updated_at = config.get("sinkhole", "updated_at", "")
+    updated_by = config.get("sinkhole", "updated_by", "")
+    try:
+        if os.path.exists(config.path):
+            parser = configparser.ConfigParser()
+            parser.read(config.path)
+            if parser.has_section("sinkhole"):
+                target = parser.get("sinkhole", "target",
+                                    fallback=target) or target
+                mode = parser.get("sinkhole", "mode",
+                                  fallback=mode) or mode
+                updated_at = parser.get("sinkhole", "updated_at",
+                                        fallback=updated_at) or ""
+                updated_by = parser.get("sinkhole", "updated_by",
+                                        fallback=updated_by) or ""
+    except (configparser.Error, OSError):
+        pass
+    valid = _validate_sinkhole_value(mode, target)
+    if valid is None:
+        return {"mode": "cname", "target": SINKHOLE_DOMAIN,
+                "updated_at": updated_at, "updated_by": updated_by,
+                "invalid_stored": True}
+    mode, target = valid
+    return {"mode": mode, "target": target,
+            "updated_at": updated_at, "updated_by": updated_by,
+            "invalid_stored": False}
+
+
+def _read_sinkhole_file(config):
+    """Baca file turunan sinkhole-target; kembalikan (mode, target)
+    atau None bila file tidak ada / tidak bisa diparse."""
+    try:
+        with open(_sinkhole_file_path(config),
+                   encoding="utf-8") as fh:
+            line = (fh.readline() or "").strip()
+    except OSError:
+        return None
+    parts = line.split()
+    if len(parts) != 2:
+        return None
+    return _validate_sinkhole_value(parts[0], parts[1])
+
+
+def _write_sinkhole_file(config, mode, target):
+    """Tulis ulang file turunan dari nilai config (atomik, mode 644 —
+    harus bisa dibaca user _dnsdist saat dnsdist load/reload)."""
+    atomic_write(_sinkhole_file_path(config), "%s %s\n" % (mode, target),
+                 mode=0o644)
+
+
+def _update_config_values(path, section, values):
+    """Edit baris kunci di file INI tanpa merusak komentar/bagian lain.
+    Hanya menyentuh kunci yang diminta di dalam section yang diminta;
+    kunci yang belum ada ditambahkan di akhir section, section yang
+    belum ada ditambahkan di akhir file. Hasil divalidasi dengan
+    configparser sebelum ditulis; mode file dipertahankan (cegatan.conf
+    660 root:cegatan — berisi secret, jangan jadi 644)."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.readlines()
+    except OSError as exc:
+        raise ApiError(500, "tidak bisa membaca %s: %s" % (path, exc))
+    try:
+        mode_file = stat.S_IMODE(os.stat(path).st_mode)
+    except OSError:
+        mode_file = 0o660
+    pending = dict(values)
+    out = []
+    in_section = False
+    section_seen = False
+    section_closed = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if in_section and pending:
+                for key in list(pending):
+                    out.append("%s = %s\n" % (key, pending.pop(key)))
+                section_closed = True
+            in_section = (stripped == "[%s]" % section)
+            if in_section:
+                section_seen = True
+            out.append(line)
+            continue
+        if in_section and not section_closed:
+            m = re.match(r"^([A-Za-z0-9_]+)\s*=", line)
+            if m and m.group(1) in pending:
+                key = m.group(1)
+                out.append("%s = %s\n" % (key, pending.pop(key)))
+                continue
+        out.append(line)
+    if not section_seen:
+        out.append("\n[%s]\n" % section)
+        for key in list(pending):
+            out.append("%s = %s\n" % (key, pending.pop(key)))
+    elif pending:
+        for key in list(pending):
+            out.append("%s = %s\n" % (key, pending.pop(key)))
+    text = "".join(out)
+    # Validasi: hasil harus bisa diparse dan nilai harus terbaca kembali.
+    parser = configparser.ConfigParser()
+    try:
+        parser.read_string(text)
+        for key, want in values.items():
+            if parser.get(section, key, fallback=None) != want:
+                raise ApiError(500, "validasi config gagal untuk %s.%s"
+                               % (section, key))
+    except configparser.Error as exc:
+        raise ApiError(500, "hasil edit config tidak valid: %s" % exc)
+    atomic_write(path, text, mode=mode_file)
+
+
+def _dig_has_answer(out):
+    """True bila output dig punya ANSWER SECTION berisi minimal satu
+    baris jawaban (bukan hanya header)."""
+    in_answer = False
+    for line in (out or "").splitlines():
+        if line.startswith(";; ANSWER SECTION:"):
+            in_answer = True
+            continue
+        if line.startswith(";;") and in_answer:
+            in_answer = False
+        if in_answer and line.strip():
+            return True
+    return False
+
+
+def _verify_sinkhole(config, mode, target, retries=1):
+    """Verifikasi end-to-end: query pornhub.com (domain yang pasti ada
+    di CDB) ke dnsdist dan periksa jawabannya cocok dengan target baru.
+    Kembalikan (ok, detail). Satu percobaan ulang bila jawaban belum
+    cocok (reload kadang butuh sepersekian detik)."""
+    for attempt in range(retries + 1):
+        rc, out, err = _run(
+            ["dig", "@127.0.0.1", "pornhub.com", "A", "+time=5",
+             "+tries=1"], timeout=8)
+        answers = []
+        in_answer = False
+        for line in (out or "").splitlines():
+            if line.startswith(";; ANSWER SECTION:"):
+                in_answer = True
+                continue
+            if line.startswith(";;") and in_answer:
+                in_answer = False
+            if in_answer and line.strip():
+                answers.append(line.strip())
+        joined = " ".join(answers)
+        if mode == "cname":
+            ok = any(target in a and "CNAME" in a for a in answers)
+            want = "CNAME %s" % target
+        else:
+            ok = any((" IN A %s" % target) in (" " + a) for a in answers)
+            want = "A %s" % target
+        detail = ("dig pornhub.com A @127.0.0.1 -> %s"
+                  % ("; ".join(answers) if answers else "(tanpa jawaban)"))
+        if ok:
+            return True, detail
+        if attempt < retries:
+            time.sleep(1)
+    return False, ("jawaban belum cocok dengan target baru (%s): %s"
+                   % (want, detail))
 
 
 def _domain_suffixes(domain):
@@ -317,6 +531,61 @@ SYNC_STATUS_FIELDS = ("source", "zone", "serial", "serial_checked_at",
                       "last_sync_at", "last_sync_status", "last_error",
                       "records", "cdb_sha256", "cdb_bytes",
                       "slave_reachable", "slave_host")
+
+
+DNSTAP_AGGREGATE_FIELDS = ("ok", "updated_at", "window_minutes",
+                            "total_queries", "blocked_queries",
+                            "top_blocked_domains", "top_clients",
+                            "top_domains", "last_blocked")
+
+
+def read_dnstap_aggregates(config):
+    """Baca agregat log per query dari aggregates.json yang ditulis
+    cegatan-dnstap-collector (default /var/lib/cegatan/dnstap/aggregates.json).
+
+    Kembalikan dict dengan available=True + field agregat bila file ada,
+    valid, dan segar (updated_at < 5 menit yang lalu); bila file belum ada
+    atau basi, available=False + note yang menjelaskan log per query belum
+    aktif. File basi diperlakukan sebagai tidak tersedia supaya dashboard
+    tidak menampilkan angka usang sebagai data live."""
+    path = config.get("paths", "dnstap_aggregates",
+                      "/var/lib/cegatan/dnstap/aggregates.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except FileNotFoundError:
+        return {"available": False,
+                "note": "log per query belum diaktifkan; aktifkan "
+                        "dulu di dnsdist bila daftar ini dibutuhkan"}
+    except (OSError, ValueError):
+        return {"available": False,
+                "note": "agregat log per query tidak bisa dibaca "
+                        "(periksa log server)"}
+    if not isinstance(raw, dict) or raw.get("ok") is not True:
+        return {"available": False,
+                "note": "agregat log per query tidak bisa dibaca "
+                        "(bukan objek JSON yang valid)"}
+    # Kesegaran: updated_at harus < 5 menit lalu (collector menulis tiap
+    # 30 detik; bila lebih tua, collector kemungkinan mati).
+    fresh = False
+    try:
+        updated = datetime.fromisoformat(
+            str(raw.get("updated_at", "")).replace("Z", "+00:00"))
+        if updated.tzinfo is None:
+            updated = updated.replace(tzinfo=timezone.utc)
+        fresh = (datetime.now(timezone.utc) - updated).total_seconds() < 300
+    except (ValueError, TypeError):
+        fresh = False
+    if not fresh:
+        return {"available": False,
+                "note": "agregat log per query basi (collector "
+                        "kemungkinan tidak jalan) — periksa service "
+                        "cegatan-dnstap-collector"}
+    out = {"available": True}
+    for key in DNSTAP_AGGREGATE_FIELDS:
+        if key in raw:
+            out[key] = raw[key]
+    return out
 
 
 def read_sync_status(config):
@@ -751,6 +1020,11 @@ class API:
             "system": snap["system"],
             "qps": qps["qps"],
             "blocked_qps": qps["blocked_qps"],
+            # Total + terblokir di level atas (dulu hanya ada di
+            # o.dnsdist.total/blocked, sehingga kartu "Total query" dan
+            # "Terblokir" di Ringkasan tampil "—").
+            "total_queries": total,
+            "blocked": blocked,
             "block_ratio": round(blocked / total, 4) if total else 0.0,
             "last_sync": last_sync,
             "dnsdist_endpoint": dns.get("endpoint"),
@@ -759,6 +1033,7 @@ class API:
     def live(self, user):
         self._need_login(user)
         snap = collectors.collect_all(self.config, self.conn)
+        dnstap = read_dnstap_aggregates(self.config)
         history = collectors.minute_history(self.conn, minutes=60)
         qps = collectors.qps_from_history(history)
         dns = snap["dnsdist"] if snap["dnsdist"].get("status") == "ok" else {}
@@ -770,16 +1045,32 @@ class API:
             "total": int(dns.get("total", 0) or 0),
             "blocked": int(dns.get("blocked", 0) or 0),
             "allowed": int(dns.get("allowed", 0) or 0),
+            # Rasio blokir (fraksi 0-1; frontend fmtPct mengalikan 100).
+            # Dulu tidak ada -> kartu Rasio di Live Monitor tampil "—".
+            "blocked_ratio": (round(
+                int(dns.get("blocked", 0) or 0)
+                / int(dns.get("total", 0) or 0), 4)
+                if int(dns.get("total", 0) or 0) else 0.0),
             "cache_hit_ratio": unb.get("cache_hit_ratio", 0.0),
             "latency_avg_us": dns.get("latency_avg_us"),
             "history": history,
-            # Top domain/klien butuh log per query (belum diaktifkan di
-            # appliance); dikembalikan kosong dengan penjelasan, bukan data
-            # karangan.
-            "top_blocked_domains": [],
-            "top_clients": [],
-            "top_domains_note": "log per query belum diaktifkan; aktifkan "
-                                "dulu di dnsdist bila daftar ini dibutuhkan",
+            # Kartu Kesehatan di Live Monitor butuh status layanan + BGP
+            # (dulu tidak dikirim -> semua "Tidak diketahui").
+            "services": snap["services"],
+            "bird": snap["bird"],
+            "last_sync": snap["sync_runs"][0] if snap["sync_runs"] else None,
+            # Top domain/klien + domain terblokir terakhir dari agregat log
+            # per query (dnstap; ditulis cegatan-dnstap-collector). Bila
+            # log belum aktif / agregat basi, kembalikan list kosong +
+            # penjelasan, bukan data karangan.
+            "top_blocked_domains": dnstap.get("top_blocked_domains", []),
+            "top_clients": dnstap.get("top_clients", []),
+            "top_domains": dnstap.get("top_domains", []),
+            "recent_blocked": dnstap.get("last_blocked", []),
+            "top_domains_note": (dnstap.get("note") or
+                "data {} menit terakhir, diperbarui {}".format(
+                    dnstap.get("window_minutes", 60),
+                    dnstap.get("updated_at", ""))),
         }, None
 
     def stats_dns(self, user, query):
@@ -799,12 +1090,40 @@ class API:
                 return int(float(raw.get(key, default) or 0))
             except (TypeError, ValueError):
                 return default
+        # Waktu rekursi Unbound dalam DETIK -> konversi ke ms (None bila
+        # kuncinya tidak ada, bukan 0 palsu).
+        _rt = raw.get("total.recursion.time.avg")
+        try:
+            avg_time_ms = round(float(_rt) * 1000, 1) if _rt is not None else None
+        except (TypeError, ValueError):
+            avg_time_ms = None
+        # Latensi dnsdist (mikrodetik) -> ms (None bila dnsdist tidak jalan).
+        _lat_us = dns.get("latency_avg_us")
+        avg_latency_ms = (round(_lat_us / 1000.0, 1)
+                          if isinstance(_lat_us, (int, float)) else None)
+        # Ukuran cache Unbound (byte) -- hanya bila kuncinya ada di stats.
+        _cs = None
+        if "mem.cache.rrset" in raw or "mem.cache.message" in raw:
+            _cs = _f("mem.cache.rrset") + _f("mem.cache.message")
+        _total = int(dns.get("total", 0) or 0)
+        _tcp = int(dns.get("tcp_queries", 0) or 0)
+        _tls = int(dns.get("tls_queries", 0) or 0)
+        _doh = int(dns.get("doh_queries", 0) or 0)
+        _qps = collectors.qps_from_history(
+            collectors.minute_history(self.conn, minutes=15))
         return 200, {
             "traffic": {
-                "total": int(dns.get("total", 0) or 0),
-                "tcp": int(dns.get("tcp_queries", 0) or 0),
-                "tls": int(dns.get("tls_queries", 0) or 0),
-                "doh": int(dns.get("doh_queries", 0) or 0),
+                "total": _total,
+                # QPS dari agregat per menit (dulu tidak ada -> "—").
+                "qps": _qps["qps"],
+                # UDP = sisa setelah TCP/TLS/DoH (dnsdist tidak memberi
+                # hitungan UDP terpisah; UDP adalah transport default).
+                "udp": max(_total - _tcp - _tls - _doh, 0),
+                "tcp": _tcp,
+                "tls": _tls,
+                # DoT = TLS (alias agar frontend yang membaca "dot" terisi).
+                "dot": _tls,
+                "doh": _doh,
                 "by_query_type": {},
                 "note": "perincian per tipe query butuh dnsdist jsonstat "
                         "dengan kunci qtype; tidak tersedia di snapshot ini",
@@ -812,26 +1131,42 @@ class API:
             "enforcement": {
                 "blocked": int(dns.get("blocked", 0) or 0),
                 "allowed": int(dns.get("allowed", 0) or 0),
+                # Penolakan ACL (acl-drops dnsdist) -- dulu tidak ada.
+                "acl_refused": int(dns.get("acl_drops", 0) or 0),
             },
             "recursion": {
                 "recursed": _f("total.num.recursereplies"),
+                # Alias: frontend membaca "recursive".
+                "recursive": _f("total.num.recursereplies"),
                 "cache_hits": _f("total.num.cachehits"),
                 "cache_miss": _f("total.num.cachemiss"),
                 "cache_hit_ratio": unb.get("cache_hit_ratio", 0.0),
                 "prefetch": _f("total.num.prefetch"),
                 "expired": _f("total.num.expired"),
-                "recursion_time_avg": raw.get("total.recursion.time.avg"),
+                "recursion_time_avg": _rt,
+                "avg_time_ms": avg_time_ms,
             },
             "results": {
                 "servfail": _f("total.num.servfail"),
                 "nxdomain": _f("total.num.nxdomain", 0),
+                # Sebaran kode respons yang tersedia (hanya SERVFAIL +
+                # NXDOMAIN; NOERROR penuh butuh log per query).
+                "rcodes": {
+                    "SERVFAIL": _f("total.num.servfail"),
+                    "NXDOMAIN": _f("total.num.nxdomain", 0),
+                },
             },
             "performance": {
-                "latency_avg_us": dns.get("latency_avg_us"),
+                "latency_avg_us": _lat_us,
+                "avg_latency_ms": avg_latency_ms,
                 "requestlist_avg": raw.get("total.requestlist.avg"),
                 "requestlist_max": raw.get("total.requestlist.max"),
+                # Antrean = ukuran rata-rata requestlist Unbound.
+                "queue": raw.get("total.requestlist.avg"),
                 "load": snap["system"].get("load1"),
                 "mem_used_pct": snap["system"].get("mem_used_pct"),
+                "memory_bytes": snap["system"].get("mem_used"),
+                "cache_size": _cs,
             },
             "history": collectors.minute_history(self.conn, minutes=minutes),
             "dnsdist_status": snap["dnsdist"].get("status"),
@@ -948,6 +1283,7 @@ class API:
             "paths", "custom_domains",
             os.path.join(_lists_dir(self.config), "custom-domains.txt"))
         merge = read_merge_manifest(self.config)
+        eff = _read_sinkhole_config(self.config)
         data = {
             "main": dict(_file_info(main),
                          records=_cdb_count(main),
@@ -955,7 +1291,9 @@ class API:
             "custom": dict(_file_info(custom_list),
                            records=_count_lines(custom_list),
                            source="blacklist custom (gabung di trustpositif.cdb)"),
-            "sinkhole": SINKHOLE_DOMAIN,
+            # Sinkhole AKTIF saat ini (bukan konstanta lama).
+            "sinkhole": eff["target"],
+            "sinkhole_mode": eff["mode"],
             "sinkhole_ips": ["139.255.196.196", "182.23.79.195"],
             "sync_runs": collectors.sync_runs(self.config, limit=10),
             "sync_status": read_sync_status(self.config),
@@ -1820,11 +2158,24 @@ class API:
         self._need_login(user)
         domain = validate_domain(
             (query.get("domain", [""])[0] or body.get("domain") or ""))
+        # Tipe query dari frontend (A/AAAA/MX/TXT/CNAME); dulu diabaikan
+        # sehingga selalu A. Divalidasi ketat -- hanya tipe yang dikenal.
+        qtype = (query.get("type", [""])[0] or body.get("type") or "A")
+        qtype = str(qtype).strip().upper()
+        if qtype not in ("A", "AAAA", "MX", "TXT", "CNAME"):
+            raise ApiError(400, "tipe query tidak dikenal: %s" % qtype)
+        t0 = time.monotonic()
         rc, out, err = _run(
-            ["dig", "@127.0.0.1", domain, "+time=5", "+tries=1"], timeout=8)
+            ["dig", "@127.0.0.1", domain, qtype, "+time=5", "+tries=1"],
+            timeout=8)
+        latency_ms = round((time.monotonic() - t0) * 1000, 1)
         answers = []
+        rcode = ""
         in_answer = False
         for line in out.splitlines():
+            m = re.search(r"status:\s*([A-Z]+)", line)
+            if m and not rcode:
+                rcode = m.group(1)
             if line.startswith(";; ANSWER SECTION:"):
                 in_answer = True
                 continue
@@ -1843,17 +2194,131 @@ class API:
         if found_custom is None:
             found_custom = False
         blocked = bool(found_main)
-        sinkhole_hit = any(SINKHOLE_DOMAIN in a for a in answers)
+        # Apakah jawaban dig memang mengarah ke sinkhole AKTIF saat ini
+        # (bukan konstanta lama): mode cname -> CNAME target; mode ip ->
+        # A record IP target.
+        eff = _read_sinkhole_config(self.config)
+        eff_mode, eff_target = eff["mode"], eff["target"]
+        if eff_mode == "ip":
+            sinkhole_hit = any((" IN A %s" % eff_target) in (" " + a)
+                               for a in answers)
+        else:
+            sinkhole_hit = any(eff_target in a and "CNAME" in a
+                               for a in answers)
+        # Asal pemblokiran (ditampilkan frontend sebagai "sumber").
+        if found_main:
+            source = "CDB utama (Kominfo)"
+        elif found_custom:
+            source = "Blacklist custom"
+        else:
+            source = ""
         return 200, {
             "domain": domain,
+            "type": qtype,
+            # Field yang dibaca frontend (dulu tidak ada -> frontend
+            # menampilkan "tidak terblokir" + "—" untuk semuanya).
+            "blocked": blocked,
+            "answer": answers[0] if answers else "",
+            "answers": answers,
+            "rcode": rcode,
+            "latency_ms": latency_ms,
+            "source": source,
+            # Field lama dipertahankan (kompatibilitas + detail).
             "blocked_in_cdb": blocked,
             "blocked_main": found_main,
             "blocked_custom": found_custom,
             "sinkhole_answer": sinkhole_hit,
-            "answers": answers,
             "dig_rc": rc,
             "dig_error": err.strip() if rc != 0 else "",
             "lookup_error": err_main,
+        }, None
+
+    # -- pengaturan: Halaman Labuh (sinkhole) --------------------------
+    def sinkhole_get(self, user):
+        """Baca setting Halaman Labuh saat ini (semua peran boleh baca).
+        applied: True bila file turunan yang dibaca dnsdist sudah cocok
+        dengan nilai config (artinya reload terakhir berhasil)."""
+        self._need_login(user)
+        cfg = _read_sinkhole_config(self.config)
+        filed = _read_sinkhole_file(self.config)
+        return 200, {
+            "mode": cfg["mode"],
+            "target": cfg["target"],
+            "updated_at": cfg["updated_at"],
+            "updated_by": cfg["updated_by"],
+            "invalid_stored": cfg["invalid_stored"],
+            "file": _sinkhole_file_path(self.config),
+            "file_present": filed is not None,
+            "applied": filed == (cfg["mode"], cfg["target"]),
+            "default_mode": "cname",
+            "default_target": SINKHOLE_DOMAIN,
+        }, None
+
+    def sinkhole_update(self, user, body, ip):
+        """Ubah Halaman Labuh (HANYA admin). Langkah: validasi -> tulis
+        config [sinkhole] -> tulis file turunan -> reload dnsdist ->
+        verifikasi via dig -> audit log. Peringatan (domain tidak
+        resolve / IP bukan privat) TIDAK memblokir penyimpanan."""
+        self._need_admin(user)
+        mode = (body.get("mode") or "").strip().lower()
+        target = (body.get("target") or "").strip()
+        if mode not in ("cname", "ip"):
+            raise ApiError(400, "mode harus 'cname' atau 'ip'")
+        warnings = []
+        if mode == "cname":
+            target = validate_domain(target)
+            # Cek resolvable via Unbound — peringatan saja, jangan blokir.
+            rc, out, err = _run(
+                ["dig", "@127.0.0.1", target, "A", "+time=3", "+tries=1"],
+                timeout=6)
+            if rc != 0 or not _dig_has_answer(out):
+                warnings.append(
+                    "domain %s tidak bisa di-resolve oleh Unbound saat "
+                    "ini; pastikan domain ini mengarah ke halaman "
+                    "landing Anda" % target)
+        else:
+            try:
+                ip_obj = ipaddress.ip_address(target)
+            except ValueError:
+                raise ApiError(400, "IP tidak valid: %r" % target)
+            if ip_obj.version != 4:
+                raise ApiError(400, "hanya IPv4 yang didukung "
+                                    "untuk mode IP")
+            target = str(ip_obj)
+            if not ip_obj.is_private:
+                warnings.append(
+                    "IP %s bukan IP privat; pastikan IP ini memang "
+                    "milik Anda" % target)
+        before = _read_sinkhole_config(self.config)
+        now = auth.now_iso()
+        username = user.get("username", "")
+        # 1. Simpan ke config [sinkhole] (sumber kebenaran tunggal).
+        _update_config_values(self.config.path, "sinkhole", {
+            "target": target, "mode": mode,
+            "updated_at": now, "updated_by": username,
+        })
+        # 2. Turunkan ke file yang dibaca dnsdist.conf.
+        _write_sinkhole_file(self.config, mode, target)
+        # 3. Reload dnsdist agar berlaku.
+        reload_ok, reload_detail = reload_dnsdist(self.config)
+        # 4. Verifikasi jawaban nyata dnsdist (bukan sekadar rc reload).
+        verified, verify_detail = _verify_sinkhole(
+            self.config, mode, target)
+        write_audit(self.conn, username, ip, "settings.sinkhole-update",
+                    {"mode": before["mode"], "target": before["target"]},
+                    {"mode": mode, "target": target,
+                     "reload_ok": reload_ok, "verified": verified})
+        return 200, {
+            "mode": mode,
+            "target": target,
+            "updated_at": now,
+            "updated_by": username,
+            "applied": bool(reload_ok and verified),
+            "reload_ok": reload_ok,
+            "reload_detail": reload_detail,
+            "verified": verified,
+            "verify_detail": verify_detail,
+            "warnings": warnings,
         }, None
 
     def logs(self, user, query):
@@ -1904,6 +2369,7 @@ class API:
         except OSError:
             pass
         data = {
+            "hostname": socket.gethostname(),
             "services": snap["services"],
             "system": snap["system"],
             "backups": backups,
@@ -1958,6 +2424,7 @@ class API:
             cfg.get("paths", "rtbh_domains_isp", ""),
             cfg.get("paths", "rtbh_merged", ""),
             cfg.get("paths", "custom_sources", ""),
+            cfg.get("sinkhole", "file", ""),
             cfg.db_path(),
         ]
         return [os.path.normpath(p) for p in candidates if p]
@@ -2100,6 +2567,10 @@ def dispatch(api, method, segments, query, body, user, token, ip,
             return api.dns_test(user, query, body)
         if segments == ["logs"] and method == "GET":
             return api.logs(user, query)
+        if segments == ["settings", "sinkhole"] and method == "GET":
+            return api.sinkhole_get(user)
+        if segments == ["settings", "sinkhole"] and method == "PUT":
+            return api.sinkhole_update(user, body, ip)
         if segments == ["system"] and method == "GET":
             return api.system_status(user)
         if segments == ["system", "backup"] and method == "POST":

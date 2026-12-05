@@ -16,6 +16,13 @@
   var userEl = document.getElementById('user-name');
   var liveTimer = null;
   var currentMenu = 'ringkasan';
+  // Penjaga navigasi: callback async halaman yang sudah ditinggal user
+  // TIDAK boleh menimpa halaman aktif. Terbukti: halaman Blacklist
+  // lambat (hitung CDB 470 MB); bila user pindah ke Blacklist Custom
+  // sebelum /blacklist selesai, callback .then-nya menimpa tampilan
+  // Blacklist Custom dengan isi Blacklist. Setiap render yang memuat
+  // data async wajib memeriksa stillOn(menuId) di awal callback-nya.
+  function stillOn(menuId) { return currentMenu === menuId; }
 
   var MENUS = [
     { id: 'ringkasan', label: 'Ringkasan', section: 'Monitor' },
@@ -29,7 +36,8 @@
     { id: 'metrics', label: 'Metrik & Prometheus', section: 'Sistem' },
     { id: 'dnstest', label: 'Uji DNS', section: 'Sistem' },
     { id: 'logs', label: 'Log & Audit', section: 'Sistem' },
-    { id: 'system', label: 'Sistem', section: 'Sistem' }
+    { id: 'system', label: 'Sistem', section: 'Sistem' },
+    { id: 'settings', label: 'Pengaturan', section: 'Sistem' }
   ];
 
   /* ---------------- Util tampilan ---------------- */
@@ -58,11 +66,40 @@
   var BADGE_KINDS = { ok: 1, danger: 1, warn: 1, grey: 1, info: 1 };
   function badge(text, kind) { return '<span class="badge badge-' + (BADGE_KINDS[kind] ? kind : 'grey') + '">' + A.esc(text) + '</span>'; }
   function svcBadge(v) {
-    if (v === true || v === 'up' || v === 'active' || v === 'running' || v === 'established') return badge('Aktif', 'ok');
+    // Nilai status boleh berupa string/boolean ATAU objek
+    // {"name":..., "status":...} (kontrak collectors.service_status).
+    // Dulu: objek langsung di-String() -> "[object Object]".
+    if (v && typeof v === 'object') {
+      v = (v.status !== undefined && v.status !== null) ? v.status
+        : (v.state !== undefined && v.state !== null) ? v.state
+        : (v.up !== undefined && v.up !== null) ? v.up : undefined;
+    }
+    if (v === true || v === 'up' || v === 'active' || v === 'running' || v === 'established' || v === 'ok') return badge('Aktif', 'ok');
     if (v === false || v === 'down' || v === 'inactive' || v === 'failed' || v === 'stopped') return badge('Mati', 'danger');
     if (v === 'passive' || v === 'waiting') return badge('Menunggu peer', 'warn');
-    if (v === undefined || v === null || v === '') return badge('Tidak diketahui', 'grey');
+    if (v === undefined || v === null || v === '' || v === 'unavailable' || v === 'unknown') return badge('Tidak diketahui', 'grey');
     return badge(String(v), 'info');
+  }
+  // Status sesi BGP dari objek bird_status (collectors.bird_status):
+  // {status, bgp: [sesi], bgp_established: bool, rtbh_routes}.
+  // rtbh_export jalan pasif (menunggu router) -> "Menunggu peer", bukan
+  // "Tidak diketahui".
+  function bgpBadge(bird) {
+    bird = A.asObject(bird);
+    if (bird.bgp_established === true) return badge('Aktif', 'ok');
+    if (A.asArray(bird.bgp).length) return badge('Menunggu peer', 'warn');
+    if (bird.status === 'unavailable') return badge('Tidak diketahui', 'grey');
+    return badge('Tidak ada peer', 'grey');
+  }
+  function bgpStatusText(bird) {
+    bird = A.asObject(bird);
+    if (bird.bgp_established === true) return 'Terhubung';
+    if (A.asArray(bird.bgp).length) return 'Menunggu peer';
+    return '—';
+  }
+  function bgpPeerName(bird) {
+    var s = A.asArray(A.asObject(bird).bgp);
+    return (s.length && s[0].name) ? s[0].name : '';
   }
   function boolBadge(v, ya, tidak) { return v ? badge(ya || 'Aktif', 'ok') : badge(tidak || 'Nonaktif', 'grey'); }
 
@@ -111,8 +148,8 @@
         var v = svc[pair[0]];
         if (v !== undefined) parts.push('<span title="' + pair[1] + '">' + pair[1] + ' ' + svcBadge(v) + '</span>');
       });
-      var bgp = A.pick(o, ['bgp', 'bgp_session', 'bgp_status']);
-      if (bgp !== undefined) parts.push('<span>BGP ' + svcBadge(bgp) + '</span>');
+      var bgp = A.asObject(o.bird || o.bgp || o.bgp_session || {});
+      if (bgp.status || bgp.bgp || bgp.bgp_established !== undefined) parts.push('<span>BGP ' + bgpBadge(bgp) + '</span>');
       svcEl.innerHTML = parts.join(' ') || '<span class="muted">Status layanan belum tersedia</span>';
     }).catch(function () {
       svcEl.innerHTML = '<span class="muted">Status layanan belum tersedia</span>';
@@ -124,10 +161,12 @@
     titleEl.textContent = 'Ringkasan';
     viewEl.innerHTML = '<div class="card"><p class="muted">Memuat ringkasan…</p></div>';
     A.get('/summary').then(function (d) {
+      if (!stillOn('ringkasan')) return;
       var o = A.asObject(d);
       var svc = A.asObject(o.services || o.layanan || {});
       var sync = A.asObject(o.sync || o.sync_terakhir || o.last_sync || {});
-      var bgp = A.asObject(o.bgp || o.bgp_session || {});
+      var bgp = A.asObject(o.bird || o.bgp || o.bgp_session || {});
+      var bgpPeer = bgpPeerName(bgp);
       var qps = A.pick(o, ['qps', 'queries_per_second']);
       var blocked = A.pick(o, ['blocked_ratio', 'rasio_blokir', 'block_ratio']);
       if (blocked === undefined && o.blocked !== undefined && o.total_queries) {
@@ -150,17 +189,17 @@
         '</tbody></table></div></div>' +
         '<div class="card"><h2>Sync terakhir</h2><dl class="kv">' +
         '<dt>Sumber</dt><dd>' + A.esc(A.pick(sync, ['source', 'sumber'], 'Feed Kominfo')) + '</dd>' +
-        '<dt>Waktu</dt><dd>' + A.esc(A.fmtWIB(A.pick(sync, ['at', 'time', 'waktu', 'last_sync']))) + '</dd>' +
+        '<dt>Waktu</dt><dd>' + A.esc(A.fmtWIB(A.pick(sync, ['at', 'time', 'waktu', 'waktu_selesai_wib', 'waktu_mulai_wib', 'last_sync']))) + '</dd>' +
         '<dt>Status</dt><dd>' + A.esc(A.pick(sync, ['status', 'hasil'], '—')) + '</dd>' +
-        '<dt>Jumlah record</dt><dd class="num">' + A.fmtNum(A.pick(sync, ['records', 'jumlah', 'entries'])) + '</dd>' +
+        '<dt>Jumlah record</dt><dd class="num">' + A.fmtNum(A.pick(sync, ['records', 'jumlah', 'entries', 'valid'])) + '</dd>' +
         '<dt>Serial</dt><dd class="mono">' + A.esc(A.pick(sync, ['serial'], '—')) + '</dd>' +
         '</dl><p class="muted" style="margin-top:10px">Sync domain dari slave Kominfo dan sync RTBH dari hub Kominfo berjalan sebagai proses terpisah.</p></div>' +
         '</div>' +
         '<div class="card"><h2>Sesi BGP (RTBH)</h2><dl class="kv">' +
-        '<dt>Status</dt><dd>' + svcBadge(A.pick(bgp, ['status', 'state'], A.pick(o, ['bgp', 'bgp_status']))) + '</dd>' +
+        '<dt>Status</dt><dd>' + bgpBadge(bgp) + '</dd>' +
         '<dt>AS lokal</dt><dd class="num">' + A.esc(A.pick(bgp, ['local_as', 'as'], '—')) + '</dd>' +
-        '<dt>Route terpasang</dt><dd class="num">' + A.fmtNum(A.pick(bgp, ['routes', 'prefix_count', 'jumlah_route'], A.pick(o, ['rtbh_routes']))) + '</dd>' +
-        '<dt>Peer</dt><dd>' + A.esc(A.pick(bgp, ['peer', 'neighbor'], '—')) + '</dd>' +
+        '<dt>Route terpasang</dt><dd class="num">' + A.fmtNum(A.pick(bgp, ['rtbh_routes', 'routes', 'prefix_count', 'jumlah_route'], A.pick(o, ['rtbh_routes']))) + '</dd>' +
+        '<dt>Peer</dt><dd>' + A.esc(bgpPeer || '—') + '</dd>' +
         '</dl></div>';
     }).catch(function (err) { showError(err, viewEl); });
   }
@@ -195,11 +234,16 @@
   }
   function loadLive(first) {
     A.get('/live').then(function (d) {
+      if (!stillOn('live')) return;
       var o = A.asObject(d);
-      var q = A.asObject(o.qps || {});
-      var masuk = Number(A.pick(q, ['masuk', 'in', 'total'], o.qps)) || 0;
-      var terus = Number(A.pick(q, ['diteruskan', 'forwarded', 'passed'], 0)) || 0;
-      var blokir = Number(A.pick(q, ['terblokir', 'blocked'], 0)) || 0;
+      // /live mengembalikan qps sebagai ANGKA di level atas (o.qps =
+      // total QPS, o.blocked_qps = QPS terblokir) -- dulu frontend
+      // membaca q.masuk/q.diteruskan/q.terblokir yang tidak ada,
+      // sehingga ketiga garis grafik selalu 0. Diteruskan = masuk - blokir.
+      var qObj = (o.qps && typeof o.qps === 'object') ? o.qps : {};
+      var masuk = Number(A.pick(qObj, ['qps', 'masuk', 'in', 'total'], A.pick(o, ['qps']))) || 0;
+      var blokir = Number(A.pick(qObj, ['blocked_qps', 'terblokir', 'blocked'], A.pick(o, ['blocked_qps']))) || 0;
+      var terus = Math.max(masuk - blokir, 0);
       var now = new Date();
       liveHistory.labels.push(A.fmtTimeOnly(now));
       liveHistory.masuk.push(masuk); liveHistory.terus.push(terus); liveHistory.blokir.push(blokir);
@@ -216,42 +260,66 @@
       var health = document.getElementById('live-health');
       if (health) {
         var svc = A.asObject(o.services || {});
+        var liveBird = A.asObject(o.bird || o.bgp || {});
+        var liveSync = A.asObject(o.last_sync || {});
+        var syncTxt = A.pick(liveSync, ['status'], '—');
+        var syncAt = A.pick(liveSync, ['waktu_selesai_wib', 'finished_at', 'waktu_mulai_wib', 'started_at']);
         health.innerHTML = '<dl class="kv">' +
           '<dt>dnsdist</dt><dd>' + svcBadge(svc.dnsdist) + '</dd>' +
           '<dt>Unbound</dt><dd>' + svcBadge(svc.unbound) + '</dd>' +
           '<dt>BIRD2</dt><dd>' + svcBadge(A.pick(svc, ['bird2', 'bird'])) + '</dd>' +
-          '<dt>Sesi BGP</dt><dd>' + svcBadge(A.pick(o, ['bgp', 'bgp_status'])) + '</dd>' +
-          '<dt>Sync terakhir</dt><dd>' + A.esc(A.pick(o, ['sync_status', 'last_sync_status'], '—')) + '</dd></dl>';
+          '<dt>Sesi BGP</dt><dd>' + bgpBadge(liveBird) + '</dd>' +
+          '<dt>Sync terakhir</dt><dd>' + A.esc(syncTxt) + (syncAt ? ' <span class="muted">(' + A.esc(syncAt) + ')</span>' : '') + '</dd></dl>';
       }
       var ratio = document.getElementById('live-ratio');
       if (ratio) {
-        ratio.innerHTML = '<div class="stat-big num">' + A.esc(A.fmtPct(A.pick(o, ['blocked_ratio', 'rasio_blokir']))) + '</div>' +
+        // blocked_ratio kini dikirim backend (fraksi 0-1; fmtPct
+        // mengalikan 100). Fallback: hitung dari blocked/total.
+        var br = A.pick(o, ['blocked_ratio', 'rasio_blokir']);
+        if (br === undefined && o.blocked !== undefined && o.total) {
+          br = o.total ? (o.blocked / o.total) : 0;
+        }
+        ratio.innerHTML = '<div class="stat-big num">' + A.esc(A.fmtPct(br)) + '</div>' +
           '<div class="stat-label">rasio blokir</div>' +
           '<div class="stat-big num" style="margin-top:10px">' + A.esc(A.fmtPct(A.pick(o, ['cache_hit_ratio', 'rasio_cache']))) + '</div>' +
           '<div class="stat-label">cache hit Unbound</div>';
       }
       var lat = document.getElementById('live-latency');
       if (lat) {
-        var l = A.asObject(o.latency || o.latensi || {});
+        // Backend hanya memberi latency_avg_us (satu angka, mikrodetik)
+        // -- tidak ada objek latency {avg,p95,p99}. Rata-rata dikonversi
+        // ke ms; p95/p99 JUJUR dinyatakan tidak tersedia (bukan "— ms").
+        var latUs = A.pick(o, ['latency_avg_us']);
+        var avgMs = (latUs === undefined || latUs === null || isNaN(Number(latUs))) ? '—' : (Number(latUs) / 1000).toFixed(1);
         lat.innerHTML = '<dl class="kv">' +
-          '<dt>Rata-rata</dt><dd class="num">' + A.esc(A.pick(l, ['avg', 'rata_rata'], '—')) + ' ms</dd>' +
-          '<dt>p95</dt><dd class="num">' + A.esc(A.pick(l, ['p95'], '—')) + ' ms</dd>' +
-          '<dt>p99</dt><dd class="num">' + A.esc(A.pick(l, ['p99'], '—')) + ' ms</dd></dl>';
+          '<dt>Rata-rata</dt><dd class="num">' + A.esc(avgMs) + (avgMs === '—' ? '' : ' ms') + '</dd>' +
+          '<dt>p95</dt><dd class="num">tidak tersedia</dd>' +
+          '<dt>p99</dt><dd class="num">tidak tersedia</dd></dl>' +
+          '<p class="muted">p95/p99 tidak tersedia dari statistik dnsdist (hanya rata-rata).</p>';
       }
       var bl = document.getElementById('live-blocked');
       if (bl) {
-        var rows = A.asArray(o.recent_blocked || o.domain_terblokir_terakhir || []);
+        // Backend memakai nama top_blocked_domains (bukan recent_blocked).
+        var rows = A.asArray(o.recent_blocked || o.top_blocked_domains || o.domain_terblokir_terakhir || []);
         bl.innerHTML = rows.length ? rows.slice(0, 8).map(function (r) {
           var name = typeof r === 'string' ? r : A.pick(r, ['domain', 'name']);
           var t = typeof r === 'object' ? A.fmtTimeOnly(A.pick(r, ['at', 'time', 'waktu'])) : '';
           return '<div style="display:flex;justify-content:space-between;gap:8px;font-size:13px;padding:4px 0;border-bottom:1px solid var(--border)">' +
             '<span class="mono">' + A.esc(name) + '</span><span class="muted">' + A.esc(t) + '</span></div>';
-        }).join('') : '<div class="empty">Belum ada domain terblokir pada jendela ini.</div>';
+        }).join('') : '<div class="empty">' + A.esc(A.pick(o, ['top_domains_note'], 'Belum ada domain terblokir pada jendela ini.')) + '</div>';
       }
       var cl = document.getElementById('live-clients');
-      if (cl) C.topList(cl, normTop(A.asArray(o.top_clients || o.klien_teratas || [])));
+      if (cl) {
+        var clRows = A.asArray(o.top_clients || o.klien_teratas || []);
+        if (clRows.length) C.topList(cl, normTop(clRows));
+        else cl.innerHTML = '<div class="empty">' + A.esc(A.pick(o, ['top_domains_note'], 'Belum ada data.')) + '</div>';
+      }
       var dm = document.getElementById('live-domains');
-      if (dm) C.topList(dm, normTop(A.asArray(o.top_domains || o.domain_teratas || [])));
+      if (dm) {
+        var dmRows = A.asArray(o.top_domains || o.top_blocked_domains || o.domain_teratas || []);
+        if (dmRows.length) C.topList(dm, normTop(dmRows));
+        else dm.innerHTML = '<div class="empty">' + A.esc(A.pick(o, ['top_domains_note'], 'Belum ada data.')) + '</div>';
+      }
     }).catch(function (err) { if (first) showError(err, viewEl); });
   }
   function normTop(rows) {
@@ -267,6 +335,7 @@
     titleEl.textContent = 'Statistik DNS';
     viewEl.innerHTML = '<div class="card"><p class="muted">Memuat statistik DNS…</p></div>';
     A.get('/stats/dns').then(function (d) {
+      if (!stillOn('stats')) return;
       var o = A.asObject(d);
       var traffic = A.asObject(o.traffic || o.lalu_lintas || {});
       var enforce = A.asObject(o.enforcement || o.penegakan || {});
@@ -287,29 +356,30 @@
           ['Total query', ['total', 'total_queries']], ['QPS', ['qps'], function (v) { return A.fmtQps(v); }],
           ['UDP', ['udp']], ['TCP', ['tcp']], ['DoT', ['dot']],
           ['Query A', ['a']], ['Query AAAA', ['aaaa']], ['Query MX', ['mx']], ['Query TXT', ['txt']]
-        ]) + '</div>' +
+        ]) + (traffic.note ? '<p class="muted">' + A.esc(traffic.note) + '</p>' : '') + '</div>' +
         '<div class="card"><h2>Penegakan</h2>' + kv(enforce, [
           ['Query terblokir', ['blocked', 'terblokir']], ['Domain terblokir terbanyak', ['top_blocked_domain'], function (v) { return A.esc(v || '—'); }],
           ['Penolakan ACL', ['acl_refused', 'acl_ditolak']], ['Penolakan rate limit', ['rate_limited']]
-        ]) + '<p class="muted">Domain terblokir terbanyak dan klien yang paling sering kena blokir juga tampil di Live Monitor.</p></div>' +
+        ]) + '<p class="muted">Domain terblokir terbanyak dan penolakan rate limit tidak tersedia: butuh log per query (belum diaktifkan).</p></div>' +
         '<div class="card"><h2>Rekursi (Unbound)</h2>' + kv(recursion, [
-          ['Query rekursif', ['recursive', 'total']], ['Dijawab dari cache', ['cache_hits', 'cache']],
+          ['Query rekursif', ['recursive', 'recursed', 'total']], ['Dijawab dari cache', ['cache_hits', 'cache']],
           ['Rasio cache hit', ['cache_hit_ratio'], function (v) { return A.fmtPct(v); }],
-          ['Waktu rekursi rata-rata', ['avg_time_ms', 'avg_ms'], function (v) { return (v === undefined ? '—' : v + ' ms'); }],
+          ['Waktu rekursi rata-rata', ['avg_time_ms', 'avg_ms'], function (v) { return (v === undefined || v === null ? '—' : v + ' ms'); }],
           ['Cache kedaluwarsa', ['expired']]
         ]) + '</div>' +
         '<div class="card"><h2>Hasil / kode respons</h2>' +
         (rcodePairs.length ? '<canvas id="chart-rcodes" class="chart"></canvas>' : '<p class="muted">Sebaran kode respons belum tersedia.</p>') +
         kv(results, [['Jawaban kosong', ['empty', 'no_data']], ['Gagal validasi DNSSEC', ['dnssec_fail', 'dnssec_bogus']]]) +
+        (rcodePairs.length ? '<p class="muted">Hanya SERVFAIL dan NXDOMAIN yang tersedia dari statistik Unbound; sebaran NOERROR penuh butuh log per query.</p>' : '') +
         '</div>' +
         '<div class="card"><h2>Kinerja</h2>' + kv(perf, [
-          ['Latensi rata-rata', ['avg_latency_ms', 'avg_ms'], function (v) { return (v === undefined ? '—' : v + ' ms'); }],
-          ['Latensi p95', ['p95_ms'], function (v) { return (v === undefined ? '—' : v + ' ms'); }],
+          ['Latensi rata-rata', ['avg_latency_ms', 'avg_ms'], function (v) { return (v === undefined || v === null ? '—' : v + ' ms'); }],
+          ['Latensi p95', ['p95_ms'], function (v) { return (v === undefined || v === null ? '—' : v + ' ms'); }],
           ['Antrean dnsdist', ['queue', 'antrean']], ['Koneksi ke Unbound', ['unbound_connections']],
-          ['CPU', ['cpu_pct', 'cpu'], function (v) { return A.fmtPct(v); }],
+          ['Beban (load 1 mnt)', ['load'], function (v) { return (v === undefined || v === null ? '—' : Number(v).toFixed(2)); }],
           ['Memori', ['memory_bytes', 'memori'], function (v) { return A.fmtBytes(v); }],
           ['Ukuran cache', ['cache_size', 'cache_bytes'], function (v) { return A.fmtBytes(v); }]
-        ]) + '</div>' +
+        ]) + '<p class="muted">Latensi p95, koneksi ke Unbound, dan ukuran cache tidak tersedia dari statistik saat ini (hanya rata-rata; Unbound ini tidak mengeluarkan statistik memori cache).</p></div>' +
         '<div class="card"><h2>Catatan retensi</h2><p>Agregat disimpan bertingkat: per menit untuk beberapa hari, per jam untuk beberapa minggu, per hari untuk jangka panjang. Log per query (bila diaktifkan) disimpan terpisah dengan retensi pendek dan aksesnya tercatat.</p></div>' +
         '</div>';
       var rc = document.getElementById('chart-rcodes');
@@ -322,6 +392,7 @@
     titleEl.textContent = 'Klien & ACL';
     viewEl.innerHTML = '<div class="card"><p class="muted">Memuat ACL…</p></div>';
     A.get('/acl').then(function (d) {
+      if (!stillOn('acl')) return;
       var rows = A.asArray(d);
       var denied = A.asArray(A.asObject(d).recent_denied || []);
       var body = rows.length ? rows.map(function (r) {
@@ -348,7 +419,8 @@
         'Menu ini hanya mengatur siapa yang boleh bertanya ke layanan DNS — akses dashboard dan SSH tidak diatur di sini.</div>' +
         '<div class="card"><h2>Subnet yang diizinkan</h2><div class="table-wrap"><table class="tbl"><thead><tr>' +
         '<th>CIDR</th><th>Grup</th><th>Keterangan</th><th>Status</th><th class="num">Query</th><th>Query terakhir</th><th>Aksi</th></tr></thead><tbody>' +
-        body + '</tbody></table></div></div>' +
+        body + '</tbody></table></div>' +
+        '<p class="muted">Kolom Query / Query terakhir tampil “—” karena jumlah query per subnet tidak dilacak (dnsdist tidak memberi statistik per ACL).</p></div>' +
         '<div class="card"><h2>Tambah subnet</h2>' +
         '<form id="form-acl-add"><div class="form-row">' +
         '<div class="field"><label>CIDR</label><input type="text" name="cidr" placeholder="contoh: 192.168.10.0/24" required></div>' +
@@ -521,6 +593,7 @@
     Promise.all([A.get('/blacklist').catch(function (e) { return { _err: e }; }),
                  A.me().catch(function () { return {}; })])
       .then(function (res) {
+        if (!stillOn('blacklist')) return;
         var d = res[0];
         if (d && d._err) { showError(d._err, viewEl); return; }
         var o = A.asObject(d);
@@ -593,6 +666,7 @@
     titleEl.textContent = 'Blacklist Custom';
     viewEl.innerHTML = '<div class="card"><p class="muted">Memuat sumber blacklist custom…</p></div>';
     A.get('/blacklist-custom').then(function (d) {
+      if (!stillOn('blacklist-custom')) return;
       var rows = A.asArray(d);
       var body = rows.length ? rows.map(function (r) {
         var id = A.pick(r, ['id']);
@@ -750,6 +824,7 @@
     titleEl.textContent = 'Whitelist';
     viewEl.innerHTML = '<div class="card"><p class="muted">Memuat whitelist…</p></div>';
     A.get('/whitelist').then(function (d) {
+      if (!stillOn('whitelist')) return;
       var rows = A.asArray(d);
       var body = rows.length ? rows.map(function (r) {
         var id = A.pick(r, ['id']);
@@ -792,12 +867,23 @@
     titleEl.textContent = 'RTBH';
     viewEl.innerHTML = '<div class="card"><p class="muted">Memuat RTBH…</p></div>';
     A.get('/rtbh').then(function (d) {
+      if (!stillOn('rtbh')) return;
       var o = A.asObject(d);
       var feed = A.asArray(o.feed_kominfo || o.kominfo || o.feed || []);
       var isp = A.asArray(o.domains_isp || o.ips_domains_isp || []);
       var custom = A.asArray(o.custom || []);
       var bird = A.asObject(o.bird || o.bird2 || {});
       var total = A.pick(o, ['total_routes', 'jumlah_route'], feed.length + isp.length + custom.length);
+      // Jumlah prefix per lapis dari files_info (untuk catatan jujur di
+      // kartu Feed/domains_isp -- angka hardcode 92.690 dulu menyesatkan
+      // karena file lapis kominfo di mesin ini kosong / belum di-sync).
+      var fiArr = A.asArray(o.files_info || []);
+      function fiCount(name) {
+        var f = fiArr.filter(function (x) { return A.pick(x, ['name']) === name; })[0];
+        return f ? A.pick(f, ['prefixes']) : undefined;
+      }
+      var kominfoCount = fiCount('kominfo');
+      var ispCount = fiCount('domains-isp');
       function groupCard(title, sub, rows, cols, rowFn, note) {
         return '<div class="card"><h2>' + title + '</h2><p class="card-sub">' + sub + '</p>' +
           '<div class="table-wrap"><table class="tbl"><thead><tr>' + cols.map(function (c) { return '<th>' + c + '</th>'; }).join('') + '</tr></thead><tbody>' +
@@ -808,20 +894,20 @@
       }
       viewEl.innerHTML =
         '<div class="grid grid-3">' +
-        statCard('Route terpasang di BIRD2', A.fmtNum(A.pick(bird, ['routes', 'installed_routes'], total)), 'route blackhole') +
-        statCard('Sesi BGP', A.esc(A.pick(bird, ['bgp_status', 'status'], '—')), A.esc(A.pick(bird, ['peer', 'neighbor'], ''))) +
+        statCard('Route terpasang di BIRD2', A.fmtNum(A.pick(bird, ['rtbh_routes', 'routes', 'installed_routes'], total)), 'route blackhole') +
+        statCard('Sesi BGP', bgpStatusText(bird), bgpPeerName(bird)) +
         statCard('Entri custom aktif', A.fmtNum(custom.filter(function (r) { return A.pick(r, ['active', 'enabled'], true); }).length), 'dari ' + A.fmtNum(custom.length) + ' entri custom') +
         '</div>' +
         '<div style="margin-top:16px">' +
         groupCard('Feed Kominfo (read-only)', 'Prefix resmi dari hub Kominfo. Tidak dapat diubah dari dashboard.',
           feed, ['Prefix', 'Community', 'Sync terakhir'], function (r) {
             return '<tr><td class="mono">' + A.esc(A.pick(r, ['prefix'])) + '</td><td class="mono">' + A.esc(A.pick(r, ['community'], '—')) + '</td><td>' + A.esc(A.fmtAgo(A.pick(r, ['synced_at', 'last_sync']))) + '</td></tr>';
-          }, 'Jumlah acuan feed: 92.690 prefix.') +
+          }, 'Jumlah prefix di file lapis kominfo: ' + A.fmtNum(kominfoCount) + (kominfoCount === 0 ? ' — feed Kominfo belum pernah di-sync ke mesin ini (file lapis kosong).' : '.')) +
         groupCard('IP domains_isp (read-only)', 'Alamat IPv4 polos dari file domains_isp Komdigi, masing-masing diperlakukan sebagai /32.',
           isp, ['IP (/32)', 'Asal'], function (r) {
             var ip = typeof r === 'string' ? r : A.pick(r, ['ip', 'prefix']);
             return '<tr><td class="mono">' + A.esc(ip) + '</td><td>domains_isp Komdigi</td></tr>';
-          }, 'Jumlah acuan: 828 alamat IPv4 polos. Tampil sebagai /32 karena sumbernya memang hanya memberi alamat polos, bukan prefix.') +
+          }, 'Jumlah acuan: ' + A.fmtNum(ispCount) + ' alamat IPv4 polos. Tampil sebagai /32 karena sumbernya memang hanya memberi alamat polos, bukan prefix. Daftar per-IP tidak ditampilkan di sini; jumlahnya ada di kartu File sumber di bawah.') +
         groupCard('Custom (dapat ditulis)', 'Prefix blackhole milik operator. Alasan wajib diisi; entri kedaluwarsa otomatis dinonaktifkan.',
           custom, ['Prefix', 'Community', 'Alasan', 'Masa berlaku', 'Status', 'Aksi'], function (r) {
             var id = A.pick(r, ['id']);
@@ -881,6 +967,7 @@
     titleEl.textContent = 'Metrik & Prometheus';
     viewEl.innerHTML = '<div class="card"><p class="muted">Memuat status exporter…</p></div>';
     A.get('/metrics-status').then(function (d) {
+      if (!stillOn('metrics')) return;
       var o = A.asObject(d);
       var exporters = A.asArray(o.exporters || []);
       var body = exporters.length ? exporters.map(function (r) {
@@ -934,15 +1021,27 @@
       resEl.innerHTML = '<p class="muted">Menguji ' + A.esc(domain) + '…</p>';
       A.post('/dns-test', { domain: domain, type: type || 'A' }).then(function (r) {
         var o = A.asObject(r);
-        var blocked = A.pick(o, ['blocked', 'terblokir']);
+        var blocked = A.pick(o, ['blocked', 'blocked_in_cdb', 'blocked_main', 'terblokir']);
         var answer = A.pick(o, ['answer', 'jawaban']);
+        var answers = A.asArray(o.answers || o.jawaban_list || []);
         var source = A.pick(o, ['source', 'sumber']);
         var rcode = A.pick(o, ['rcode', 'kode_respons']);
+        var latency = A.pick(o, ['latency_ms', 'waktu_ms']);
+        // Tampilkan SEMUA baris jawaban dig (respons dnsdist) -- user
+        // harus bisa melihat CNAME sinkhole-nya, bukan hanya status.
+        var answerHtml;
+        if (answers.length) {
+          answerHtml = answers.map(function (a) { return A.esc(a); }).join('<br>');
+        } else if (answer !== undefined && answer !== null && answer !== '') {
+          answerHtml = A.esc(typeof answer === 'object' ? JSON.stringify(answer) : answer);
+        } else {
+          answerHtml = '—';
+        }
         resEl.innerHTML = '<div class="alert ' + (blocked ? 'alert-warn' : 'alert-ok') + '"><strong>' + A.esc(domain) + ' ' +
           (blocked ? 'TERBLOKIR' : 'tidak terblokir') + '</strong>' + (source ? ' — sumber: ' + A.esc(source) : '') + '</div>' +
-          '<dl class="kv"><dt>Jawaban</dt><dd class="mono">' + A.esc(answer === undefined ? '—' : (typeof answer === 'object' ? JSON.stringify(answer) : answer)) + '</dd>' +
+          '<dl class="kv"><dt>Jawaban (respons dnsdist)</dt><dd class="mono">' + answerHtml + '</dd>' +
           '<dt>Kode respons</dt><dd>' + A.esc(rcode || '—') + '</dd>' +
-          '<dt>Waktu jawab</dt><dd class="num">' + A.esc(A.pick(o, ['latency_ms', 'waktu_ms'], '—')) + ' ms</dd></dl>';
+          '<dt>Waktu jawab</dt><dd class="num">' + A.esc(latency === undefined || latency === null || latency === '' ? '—' : latency) + ' ms</dd></dl>';
       }).catch(function (e) { resEl.innerHTML = '<div class="alert alert-err">' + A.esc(e.message) + '</div>'; });
     }
     bindForm('form-dns-test', function (fd) { runTest(String(fd.get('domain')).trim(), fd.get('type')); });
@@ -1006,13 +1105,40 @@
     titleEl.textContent = 'Sistem';
     viewEl.innerHTML = '<div class="card"><p class="muted">Memuat status sistem…</p></div>';
     A.get('/system').then(function (d) {
+      if (!stillOn('system')) return;
       var o = A.asObject(d);
-      var services = A.asArray(o.services || []);
-      var res = A.asObject(o.resources || o.resource || {});
+      // Backend mengembalikan data mesin di key "system" (bukan
+      // "resources") -- dulu dibaca o.resources sehingga res = {} dan
+      // kartu Resource mesin menampilkan semua "—".
+      var res = A.asObject(o.system || o.resources || o.resource || {});
+      // Backend TIDAK menyediakan cpu_pct -- yang ada load average
+      // 1/5/15 menit. Jangan tampilkan CPU % palsu; tampilkan load.
+      var l1 = A.pick(res, ['load1']), l5 = A.pick(res, ['load5']), l15 = A.pick(res, ['load15']);
+      var loadTxt = (l1 === undefined || l1 === null) ? '—' :
+        [l1, l5, l15].map(function (v) { return (v === undefined || v === null || isNaN(Number(v))) ? '—' : Number(v).toFixed(2); }).join(' / ');
+      // uptime_seconds (angka) -> "3 hari 4 jam"; bila backend suatu
+      // saat mengirim string, tampilkan apa adanya.
+      var up = A.pick(res, ['uptime_seconds', 'uptime']);
+      var upTxt = (up === undefined || up === null || up === '') ? '—' :
+        (isNaN(Number(up)) ? String(up) : A.fmtDuration(up));
       var users = A.asArray(o.users || o.pengguna || []);
-      var svcRows = services.length ? services.map(function (r) {
-        return '<tr><td>' + A.esc(A.pick(r, ['name', 'nama'])) + '</td><td>' + svcBadge(A.pick(r, ['status', 'state'])) + '</td><td>' + A.esc(A.pick(r, ['uptime', 'since'], '—')) + '</td></tr>';
-      }).join('') : emptyRow(3, 'Daftar service belum tersedia.');
+      // /system mengembalikan services sebagai DICT {dnsdist:{...}, ...}
+      // (kontrak collectors.collect_all) — dulu dibaca sebagai array
+      // sehingga halaman Sistem selalu menampilkan "belum tersedia".
+      var svcObj = A.asObject(o.services || {});
+      var svcOrder = [['dnsdist', 'dnsdist'], ['unbound', 'Unbound'], ['bird', 'BIRD2'], ['bird2', 'BIRD2'], ['dashboard', 'Dashboard']];
+      var svcRows = '';
+      svcOrder.forEach(function (pair) {
+        var v = svcObj[pair[0]];
+        if (v !== undefined) svcRows += '<tr><td>' + pair[1] + '</td><td>' + svcBadge(v) + '</td><td>' + A.esc(A.pick(A.asObject(v), ['since', 'uptime'], '—')) + '</td></tr>';
+      });
+      if (!svcRows) {
+        // Fallback kontrak lama: services berupa array [{name, status}].
+        var services = A.asArray(o.services || []);
+        svcRows = services.length ? services.map(function (r) {
+          return '<tr><td>' + A.esc(A.pick(r, ['name', 'nama'])) + '</td><td>' + svcBadge(A.pick(r, ['status', 'state'])) + '</td><td>' + A.esc(A.pick(r, ['uptime', 'since'], '—')) + '</td></tr>';
+        }).join('') : emptyRow(3, 'Daftar service belum tersedia.');
+      }
       var userRows = users.length ? users.map(function (r) {
         return '<tr><td>' + A.esc(A.pick(r, ['username', 'nama'])) + '</td><td>' + A.esc(A.pick(r, ['role', 'peran'], '—')) + '</td><td>' + A.esc(A.fmtAgo(A.pick(r, ['last_login', 'login_terakhir']))) + '</td></tr>';
       }).join('') : emptyRow(3, 'Belum ada pengguna terdaftar.');
@@ -1020,16 +1146,16 @@
         '<div class="grid grid-2">' +
         '<div class="card"><h2>Status service</h2><div class="table-wrap"><table class="tbl"><thead><tr><th>Service</th><th>Status</th><th>Sejak</th></tr></thead><tbody>' + svcRows + '</tbody></table></div></div>' +
         '<div class="card"><h2>Resource mesin</h2><dl class="kv">' +
-        '<dt>CPU</dt><dd class="num">' + A.esc(A.fmtPct(A.pick(res, ['cpu_pct', 'cpu']))) + '</dd>' +
-        '<dt>Memori</dt><dd class="num">' + A.esc(A.fmtBytes(A.pick(res, ['memory_used', 'memori_pakai']))) + ' / ' + A.esc(A.fmtBytes(A.pick(res, ['memory_total', 'memori_total']))) + '</dd>' +
+        '<dt>Beban (load avg 1/5/15 mnt)</dt><dd class="num">' + A.esc(loadTxt) + '</dd>' +
+        '<dt>Memori</dt><dd class="num">' + A.esc(A.fmtBytes(A.pick(res, ['mem_used', 'memory_used', 'memori_pakai']))) + ' / ' + A.esc(A.fmtBytes(A.pick(res, ['mem_total', 'memory_total', 'memori_total']))) + '</dd>' +
         '<dt>Disk</dt><dd class="num">' + A.esc(A.fmtBytes(A.pick(res, ['disk_used', 'disk_pakai']))) + ' / ' + A.esc(A.fmtBytes(A.pick(res, ['disk_total', 'disk_total']))) + '</dd>' +
-        '<dt>Uptime</dt><dd>' + A.esc(A.pick(res, ['uptime'], '—')) + '</dd>' +
+        '<dt>Uptime</dt><dd>' + A.esc(upTxt) + '</dd>' +
         '<dt>Hostname</dt><dd class="mono">' + A.esc(A.pick(o, ['hostname'], '—')) + '</dd></dl></div>' +
         '</div>' +
         '<div class="card"><h2>Backup konfigurasi</h2><p>Satu berkas berisi konfigurasi dnsdist, Unbound, BIRD2, daftar ACL, daftar custom, dan pengaturan dashboard.</p>' +
         '<button class="btn" id="btn-backup">Unduh backup konfigurasi</button> <span id="backup-msg" class="muted"></span></div>' +
         '<div class="card"><h2>Pengguna dashboard</h2><div class="table-wrap"><table class="tbl"><thead><tr><th>Pengguna</th><th>Peran</th><th>Login terakhir</th></tr></thead><tbody>' + userRows + '</tbody></table></div>' +
-        '<p class="muted">Peran: penampil (hanya baca), operator (ubah ACL / whitelist / blacklist custom / RTBH custom), admin (pengguna, retensi, rollback).</p></div>';
+        '<p class="muted">Peran: penampil (hanya baca), operator (ubah ACL / whitelist / blacklist custom / RTBH custom), admin (pengguna, retensi, rollback, pengaturan Halaman Labuh).</p></div>';
       var bb = document.getElementById('btn-backup');
       if (bb) bb.addEventListener('click', function () {
         document.getElementById('backup-msg').textContent = 'Menyiapkan backup…';
@@ -1064,12 +1190,143 @@
     }).catch(function (err) { showError(err, viewEl); });
   }
 
+  /* ---------------- 13. Pengaturan ---------------- */
+  // Halaman Labuh (sinkhole) untuk domain terblokir: CNAME ke domain
+  // landing atau IP lokal langsung. Hanya admin yang boleh mengubah;
+  // operator/penampil hanya melihat nilai aktif (read-only).
+  function renderSettings() {
+    titleEl.textContent = 'Pengaturan';
+    viewEl.innerHTML = '<div class="card"><p class="muted">Memuat pengaturan…</p></div>';
+    Promise.all([A.get('/settings/sinkhole').catch(function (e) { return { _err: e }; }),
+                 A.me().catch(function () { return {}; })])
+      .then(function (res) {
+        if (!stillOn('settings')) return;
+        var d = res[0];
+        if (d && d._err) { showError(d._err, viewEl); return; }
+        var o = A.asObject(d);
+        var me = A.asObject(A.asObject(res[1]).user || res[1]);
+        var role = A.pick(me, ['role', 'peran']);
+        var isAdmin = role === 'admin';
+        var mode = A.pick(o, ['mode'], 'cname');
+        var target = A.pick(o, ['target'], 'lamanlabuh.aduankonten.id');
+        var applied = o.applied === true;
+        var updatedAt = A.pick(o, ['updated_at']);
+        var updatedBy = A.pick(o, ['updated_by']);
+        var modeTxt = mode === 'ip'
+          ? 'IP lokal langsung (A record)'
+          : 'CNAME ke domain';
+        var appliedHtml = applied
+          ? badge('Aktif — sudah diterapkan', 'ok')
+          : badge('Belum diterapkan', 'warn');
+        var formHtml;
+        if (isAdmin) {
+          formHtml =
+            '<div class="card"><h2>Ubah Halaman Labuh</h2>' +
+            '<form id="form-sinkhole">' +
+            '<div class="form-row"><div class="field"><label>Mode</label>' +
+            '<label style="display:block;font-weight:normal"><input type="radio" name="mode" value="cname"' + (mode === 'cname' ? ' checked' : '') + '> CNAME ke domain</label>' +
+            '<label style="display:block;font-weight:normal"><input type="radio" name="mode" value="ip"' + (mode === 'ip' ? ' checked' : '') + '> IP lokal langsung</label>' +
+            '</div></div>' +
+            '<div class="form-row"><div class="field"><label>Target</label>' +
+            '<input type="text" name="target" id="input-sinkhole-target" value="' + A.esc(target) + '" required>' +
+            '<p class="muted" id="hint-sinkhole-target"></p></div></div>' +
+            '<button class="btn" type="submit">Simpan &amp; terapkan</button> ' +
+            '<button class="btn btn-secondary" type="button" id="btn-sinkhole-test">Uji jawaban sekarang</button>' +
+            '</form><div id="sinkhole-result" style="margin-top:14px"></div></div>';
+        } else {
+          formHtml =
+            '<div class="card"><h2>Ubah Halaman Labuh</h2>' +
+            '<p class="muted">Peran Anda (' + A.esc(role || '—') + ') hanya boleh melihat pengaturan ini. Perubahan Halaman Labuh butuh peran admin.</p></div>';
+        }
+        viewEl.innerHTML =
+          '<div class="card"><h2>Halaman Labuh (sinkhole)</h2>' +
+          '<p class="card-sub">Tujuan jawaban untuk domain terblokir. Berlaku untuk SEMUA domain di blacklist (Kominfo + custom).</p>' +
+          '<dl class="kv">' +
+          '<dt>Mode aktif</dt><dd>' + A.esc(modeTxt) + '</dd>' +
+          '<dt>Target aktif</dt><dd class="mono">' + A.esc(target) + '</dd>' +
+          '<dt>Status penerapan</dt><dd>' + appliedHtml + '</dd>' +
+          '<dt>Terakhir diubah</dt><dd>' + A.esc(updatedAt ? A.fmtWIB(updatedAt) : '—') + (updatedBy ? ' oleh ' + A.esc(updatedBy) : '') + '</dd>' +
+          '<dt>File dnsdist</dt><dd class="mono">' + A.esc(A.pick(o, ['file'], '/etc/dnsdist/sinkhole-target')) + '</dd>' +
+          '</dl>' +
+          '<p class="muted">Mode CNAME: domain terblokir dijawab CNAME ke target — target harus bisa di-resolve Unbound ke IP halaman landing. ' +
+          'Mode IP: domain terblokir dijawab langsung A record IP target (untuk landing page di network sendiri; query AAAA dijawab NODATA). ' +
+          'Perubahan disimpan ke config lalu dnsdist di-reload dan jawabannya diverifikasi.</p></div>' +
+          formHtml;
+        if (!isAdmin) return;
+        var hintEl = document.getElementById('hint-sinkhole-target');
+        var inputEl = document.getElementById('input-sinkhole-target');
+        function updateHint() {
+          var m = 'cname';
+          var radios = viewEl.querySelectorAll('input[name="mode"]');
+          radios.forEach(function (r) { if (r.checked) m = r.value; });
+          if (m === 'ip') {
+            inputEl.placeholder = 'contoh: 10.1.1.10';
+            hintEl.textContent = 'IPv4 lokal yang melayani halaman landing Anda. Peringatan ditampilkan (bukan ditolak) bila IP bukan privat.';
+          } else {
+            inputEl.placeholder = 'contoh: lamanlabuh.aduankonten.id';
+            hintEl.textContent = 'Domain halaman landing. Bila domain tidak bisa di-resolve Unbound, disimpan tetap dengan peringatan.';
+          }
+        }
+        viewEl.querySelectorAll('input[name="mode"]').forEach(function (r) {
+          r.addEventListener('change', updateHint);
+        });
+        updateHint();
+        bindForm('form-sinkhole', function (fd) {
+          var newMode = String(fd.get('mode') || 'cname').trim();
+          var newTarget = String(fd.get('target') || '').trim();
+          if (!newTarget) { toast('Target wajib diisi.', 'err'); return; }
+          var resEl = document.getElementById('sinkhole-result');
+          confirmDlg({
+            title: 'Ubah Halaman Labuh',
+            body: 'Ganti target sinkhole menjadi ' + newTarget + ' (' + (newMode === 'ip' ? 'IP lokal' : 'CNAME') + ')? Semua domain terblokir akan dijawab ke target baru setelah dnsdist di-reload.',
+            okLabel: 'Ya, simpan & terapkan'
+          }).then(function (ok) {
+            if (!ok) return;
+            resEl.innerHTML = '<p class="muted">Menyimpan &amp; menerapkan…</p>';
+            A.put('/settings/sinkhole', { mode: newMode, target: newTarget }).then(function (r) {
+              var o2 = A.asObject(r);
+              var warns = A.asArray(o2.warnings || []);
+              var html = '<div class="alert ' + (o2.applied ? 'alert-ok' : 'alert-warn') + '"><strong>' +
+                (o2.applied ? 'Halaman Labuh berhasil diubah &amp; diterapkan.' : 'Tersimpan, tapi BELUM terverifikasi teraplikasi.') + '</strong><br>' +
+                'Target baru: <span class="mono">' + A.esc(A.pick(o2, ['target'], newTarget)) + '</span> (' + A.esc(A.pick(o2, ['mode'], newMode)) + ')<br>' +
+                'Reload dnsdist: ' + A.esc(o2.reload_ok ? 'berhasil' : 'GAGAL') +
+                (o2.reload_detail ? ' — ' + A.esc(o2.reload_detail) : '') + '<br>' +
+                'Verifikasi jawaban: ' + A.esc(o2.verified ? 'cocok' : 'TIDAK cocok') +
+                (o2.verify_detail ? ' — ' + A.esc(o2.verify_detail) : '') + '</div>';
+              if (warns.length) {
+                html += '<div class="alert alert-warn">' + warns.map(function (w) { return A.esc(w); }).join('<br>') + '</div>';
+              }
+              resEl.innerHTML = html;
+              toast(o2.applied ? 'Halaman Labuh diubah.' : 'Tersimpan tapi belum terverifikasi — periksa detail.', o2.applied ? 'ok' : 'err');
+              setTimeout(function () { renderSettings(); }, 2500);
+            }).catch(function (e) { resEl.innerHTML = '<div class="alert alert-err">' + A.esc(e.message) + '</div>'; });
+          });
+        });
+        var testBtn = document.getElementById('btn-sinkhole-test');
+        if (testBtn) testBtn.addEventListener('click', function () {
+          var resEl = document.getElementById('sinkhole-result');
+          resEl.innerHTML = '<p class="muted">Menguji pornhub.com…</p>';
+          A.post('/dns-test', { domain: 'pornhub.com', type: 'A' }).then(function (r) {
+            var o2 = A.asObject(r);
+            var answers = A.asArray(o2.answers || []);
+            resEl.innerHTML = '<div class="alert ' + (o2.blocked ? 'alert-warn' : 'alert-ok') + '"><strong>pornhub.com ' +
+              (o2.blocked ? 'TERBLOKIR' : 'tidak terblokir') + '</strong></div>' +
+              '<dl class="kv"><dt>Jawaban (respons dnsdist)</dt><dd class="mono">' +
+              (answers.length ? answers.map(function (a) { return A.esc(a); }).join('<br>') : '—') + '</dd>' +
+              '<dt>Kode respons</dt><dd>' + A.esc(A.pick(o2, ['rcode'], '—')) + '</dd>' +
+              '<dt>Waktu jawab</dt><dd class="num">' + A.esc(A.pick(o2, ['latency_ms'], '—')) + ' ms</dd></dl>';
+          }).catch(function (e) { resEl.innerHTML = '<div class="alert alert-err">' + A.esc(e.message) + '</div>'; });
+        });
+      });
+  }
+
   /* ---------------- Router ---------------- */
   var RENDERERS = {
     'ringkasan': renderRingkasan, 'live': renderLive, 'stats': renderStats,
     'acl': renderAcl, 'blacklist': renderBlacklist, 'blacklist-custom': renderBlacklistCustom,
     'whitelist': renderWhitelist, 'rtbh': renderRtbh, 'metrics': renderMetrics,
-    'dnstest': renderDnsTest, 'logs': renderLogs, 'system': renderSystem
+    'dnstest': renderDnsTest, 'logs': renderLogs, 'system': renderSystem,
+    'settings': renderSettings
   };
 
   function navigate(menuId) {
@@ -1109,7 +1366,11 @@
     document.getElementById('btn-logout').addEventListener('click', function () { A.logout(); });
     A.me().then(function (d) {
       var o = A.asObject(d);
-      userEl.textContent = A.pick(o, ['username', 'name', 'user'], 'admin');
+      // /auth/me mengembalikan {user: {username, role, ...}} -- o.user
+      // adalah OBJEK; dulu A.pick(o, [..., 'user']) mengembalikan objek
+      // itu sehingga textContent jadi "[object Object]".
+      var u = A.asObject(o.user);
+      userEl.textContent = A.pick(u, ['username', 'name'], A.pick(o, ['username', 'name'], 'admin'));
     }).catch(function () { userEl.textContent = '—'; });
     refreshHeaderStatus();
     var hash = (location.hash || '').replace('#/', '');
