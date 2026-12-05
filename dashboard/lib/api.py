@@ -535,6 +535,7 @@ SYNC_STATUS_FIELDS = ("source", "zone", "serial", "serial_checked_at",
 
 DNSTAP_AGGREGATE_FIELDS = ("ok", "updated_at", "window_minutes",
                             "total_queries", "blocked_queries",
+                            "qps", "blocked_qps", "qtypes",
                             "top_blocked_domains", "top_clients",
                             "top_domains", "last_blocked")
 
@@ -1007,10 +1008,46 @@ class API:
             pass  # agregat gagal simpan tidak boleh merusak /summary
         history = collectors.minute_history(self.conn, minutes=15)
         qps = collectors.qps_from_history(history)
+        # QPS utama dari dnstap (real-time, jendela 60 detik) bila segar;
+        # fallback ke stats_minute bila dnstap belum aktif/basi.
+        # (Alasan: lihat komentar di live() -- stats_minute saja rapuh.)
+        dnstap = read_dnstap_aggregates(self.config)
+        if dnstap.get("available") and isinstance(
+                dnstap.get("qps"), (int, float)):
+            qps = {"qps": float(dnstap["qps"]),
+                   "blocked_qps": float(dnstap.get("blocked_qps", 0.0) or 0.0)}
         dns = snap["dnsdist"] if snap["dnsdist"].get("status") == "ok" else {}
         total = int(dns.get("total", 0) or 0)
         blocked = int(dns.get("blocked", 0) or 0)
         last_sync = snap["sync_runs"][0] if snap["sync_runs"] else None
+        # "Jumlah record" di kartu Sync: laporan run "unchanged" (dan
+        # laporan lama) tidak membawa field records -- frontend menampilkan
+        # "—". Perkaya dari sync-status.json (punya records terakhir)
+        # bila laporan run tidak punya angka records/jumlah/entries/valid.
+        if isinstance(last_sync, dict):
+            _has_records = any(
+                isinstance(last_sync.get(k), (int, float))
+                for k in ("records", "jumlah", "entries", "valid",
+                          "diterima", "jumlah_baru"))
+            if not _has_records:
+                _sync_status = read_sync_status(self.config)
+                _rec = _sync_status.get("records")
+                if isinstance(_rec, (int, float)):
+                    last_sync = dict(last_sync)
+                    last_sync["records"] = int(_rec)
+        # "Terblokir" dari dnstap (bukan dnsdist): dnsdist `blocked`
+        # (rule-drop) SELALU 0 karena blokir dilakukan via SpoofAction,
+        # bukan rule-drop -- jadi kartu "Terblokir" di Ringkasan tampil 0
+        # walau query nyata diblokir. dnstap menghitung blokir via lookup
+        # CDB (benar). Bila dnstap segar, pakai blocked_queries (jendela
+        # 60 menit) + rasio dari jendela yang sama (konsisten).
+        block_ratio = round(blocked / total, 4) if total else 0.0
+        if dnstap.get("available"):
+            dn_blocked = int(dnstap.get("blocked_queries", 0) or 0)
+            dn_total = int(dnstap.get("total_queries", 0) or 0)
+            blocked = dn_blocked
+            block_ratio = (round(dn_blocked / dn_total, 4)
+                           if dn_total else 0.0)
         return 200, {
             "ts": snap["ts"],
             "services": snap["services"],
@@ -1025,7 +1062,7 @@ class API:
             # "Terblokir" di Ringkasan tampil "—").
             "total_queries": total,
             "blocked": blocked,
-            "block_ratio": round(blocked / total, 4) if total else 0.0,
+            "block_ratio": block_ratio,
             "last_sync": last_sync,
             "dnsdist_endpoint": dns.get("endpoint"),
         }, None
@@ -1035,22 +1072,51 @@ class API:
         snap = collectors.collect_all(self.config, self.conn)
         dnstap = read_dnstap_aggregates(self.config)
         history = collectors.minute_history(self.conn, minutes=60)
+        # Simpan agregat menit ini juga dari /live (dulu hanya /summary
+        # yang menyimpan) -- halaman Live Monitor me-refresh tiap 5 detik,
+        # jadi ini yang membuat riwayat stats_minute tetap segar dan QPS
+        # grafik tidak basi. Gagal simpan tidak boleh merusak /live.
+        try:
+            collectors.store_minute_aggregate(self.conn, snap)
+        except Exception:
+            pass
         qps = collectors.qps_from_history(history)
+        # QPS UTAMA dari dnstap (real-time, jendela 60 detik, ditulis
+        # collector tiap 30 detik, independen dari kunjungan dashboard).
+        # Dulu QPS hanya dari stats_minute (dua snapshot terakhir) --
+        # rapuh: riwayat jarang (hanya saat Ringkasan dibuka), gap
+        # berjam-jam, dan counter dnsdist me-reset tiap restart sehingga
+        # delta negatif. Bila dnstap segar + ada angka qps, pakai itu;
+        # bila tidak, fallback ke stats_minute.
+        if dnstap.get("available") and isinstance(
+                dnstap.get("qps"), (int, float)):
+            qps = {"qps": float(dnstap["qps"]),
+                   "blocked_qps": float(dnstap.get("blocked_qps", 0.0) or 0.0)}
         dns = snap["dnsdist"] if snap["dnsdist"].get("status") == "ok" else {}
         unb = snap["unbound"] if snap["unbound"].get("status") == "ok" else {}
+        # "blocked" + rasio dari dnstap bila segar (alasan sama seperti
+        # di summary(): dnsdist rule-drop selalu 0 karena blokir via
+        # SpoofAction). Jendela 60 menit, konsisten satu sama lain.
+        _live_total = int(dns.get("total", 0) or 0)
+        _live_blocked = int(dns.get("blocked", 0) or 0)
+        _live_ratio = (round(_live_blocked / _live_total, 4)
+                       if _live_total else 0.0)
+        if dnstap.get("available"):
+            _dn_blocked = int(dnstap.get("blocked_queries", 0) or 0)
+            _dn_total = int(dnstap.get("total_queries", 0) or 0)
+            _live_blocked = _dn_blocked
+            _live_ratio = (round(_dn_blocked / _dn_total, 4)
+                           if _dn_total else 0.0)
         return 200, {
             "ts": snap["ts"],
             "qps": qps["qps"],
             "blocked_qps": qps["blocked_qps"],
-            "total": int(dns.get("total", 0) or 0),
-            "blocked": int(dns.get("blocked", 0) or 0),
-            "allowed": int(dns.get("allowed", 0) or 0),
+            "total": _live_total,
+            "blocked": _live_blocked,
+            "allowed": max(_live_total - _live_blocked, 0),
             # Rasio blokir (fraksi 0-1; frontend fmtPct mengalikan 100).
             # Dulu tidak ada -> kartu Rasio di Live Monitor tampil "—".
-            "blocked_ratio": (round(
-                int(dns.get("blocked", 0) or 0)
-                / int(dns.get("total", 0) or 0), 4)
-                if int(dns.get("total", 0) or 0) else 0.0),
+            "blocked_ratio": _live_ratio,
             "cache_hit_ratio": unb.get("cache_hit_ratio", 0.0),
             "latency_avg_us": dns.get("latency_avg_us"),
             "history": history,
@@ -1111,6 +1177,21 @@ class API:
         _doh = int(dns.get("doh_queries", 0) or 0)
         _qps = collectors.qps_from_history(
             collectors.minute_history(self.conn, minutes=15))
+        # Agregat dnstap (segar) untuk field yang TIDAK ada di statistik
+        # dnsdist/Unbound: perincian qtype, domain terblokir terbanyak,
+        # dan jumlah terblokir yang benar (dnsdist rule-drop selalu 0).
+        _dnstap = read_dnstap_aggregates(self.config)
+        _dn_ok = bool(_dnstap.get("available"))
+        _dn_qtypes = (_dnstap.get("qtypes") if _dn_ok
+                      and isinstance(_dnstap.get("qtypes"), dict) else {})
+        _dn_top_blocked = (_dnstap.get("top_blocked_domains") if _dn_ok
+                           and isinstance(
+                               _dnstap.get("top_blocked_domains"), list)
+                           else [])
+        _dn_blocked = (int(_dnstap.get("blocked_queries", 0) or 0)
+                       if _dn_ok else int(dns.get("blocked", 0) or 0))
+        _dn_total = (int(_dnstap.get("total_queries", 0) or 0)
+                     if _dn_ok else 0)
         return 200, {
             "traffic": {
                 "total": _total,
@@ -1124,15 +1205,31 @@ class API:
                 # DoT = TLS (alias agar frontend yang membaca "dot" terisi).
                 "dot": _tls,
                 "doh": _doh,
-                "by_query_type": {},
-                "note": "perincian per tipe query butuh dnsdist jsonstat "
-                        "dengan kunci qtype; tidak tersedia di snapshot ini",
+                # Perincian qtype dari dnstap (jendela 60 menit). dnsdist
+                # web API tidak menyediakan hitungan per qtype, jadi tanpa
+                # dnstap field ini tetap kosong ("—").
+                "by_query_type": dict(_dn_qtypes),
+                "a": int(_dn_qtypes.get("A", 0) or 0),
+                "aaaa": int(_dn_qtypes.get("AAAA", 0) or 0),
+                "mx": int(_dn_qtypes.get("MX", 0) or 0),
+                "txt": int(_dn_qtypes.get("TXT", 0) or 0),
+                "note": (None if _dn_qtypes else
+                         "perincian per tipe query butuh log per query "
+                         "(dnstap) yang aktif; dnsdist web API tidak "
+                         "menyediakan hitungan per qtype"),
             },
             "enforcement": {
-                "blocked": int(dns.get("blocked", 0) or 0),
-                "allowed": int(dns.get("allowed", 0) or 0),
+                "blocked": _dn_blocked,
+                "allowed": max(_total - _dn_blocked, 0),
                 # Penolakan ACL (acl-drops dnsdist) -- dulu tidak ada.
                 "acl_refused": int(dns.get("acl_drops", 0) or 0),
+                # Blokir dinamis/rate-limit dnsdist.
+                "rate_limited": int(dns.get("dyn_blocked", 0) or 0),
+                # Domain terblokir terbanyak (60 menit terakhir, dnstap).
+                "top_blocked_domain": (
+                    _dn_top_blocked[0].get("domain")
+                    if _dn_top_blocked and isinstance(
+                        _dn_top_blocked[0], dict) else None),
             },
             "recursion": {
                 "recursed": _f("total.num.recursereplies"),
@@ -1147,13 +1244,21 @@ class API:
                 "avg_time_ms": avg_time_ms,
             },
             "results": {
-                "servfail": _f("total.num.servfail"),
-                "nxdomain": _f("total.num.nxdomain", 0),
-                # Sebaran kode respons yang tersedia (hanya SERVFAIL +
-                # NXDOMAIN; NOERROR penuh butuh log per query).
+                # Kode respons dari frontend dnsdist (yang benar-benar
+                # diterima klien). Unbound tidak melaporkan servfail/
+                # nxdomain di stats ini, jadi angka Unbound selalu 0.
+                "servfail": int(dns.get("frontend_servfail", 0) or 0),
+                "nxdomain": int(dns.get("frontend_nxdomain", 0) or 0),
+                "noerror": int(dns.get("frontend_noerror", 0) or 0),
+                "empty": int(dns.get("empty_queries", 0) or 0),
+                # Gagal validasi DNSSEC: tidak dilaporkan Unbound maupun
+                # dnsdist di setup ini (bogus tidak ada di stats) -- tetap
+                # None agar frontend tampil "—" (bukan 0 palsu).
+                "dnssec_fail": None,
                 "rcodes": {
-                    "SERVFAIL": _f("total.num.servfail"),
-                    "NXDOMAIN": _f("total.num.nxdomain", 0),
+                    "NOERROR": int(dns.get("frontend_noerror", 0) or 0),
+                    "SERVFAIL": int(dns.get("frontend_servfail", 0) or 0),
+                    "NXDOMAIN": int(dns.get("frontend_nxdomain", 0) or 0),
                 },
             },
             "performance": {

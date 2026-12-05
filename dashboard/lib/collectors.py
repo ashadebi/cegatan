@@ -131,6 +131,18 @@ def _normalize_dnsdist(data, endpoint):
         "tcp_queries": _num(data, "tcp-queries"),
         "tls_queries": _num(data, "tls-queries"),
         "doh_queries": _num(data, "doh-queries"),
+        # Untuk halaman Statistik (dnsdist web API tidak punya qtype,
+        # tapi punya field ini):
+        # - dyn-blocked: blokir dinamis/rate-limit (penolakan rate limit).
+        # - empty-queries: query kosong (jawaban kosong).
+        # - frontend-noerror/nxdomain/servfail: kode respons yang
+        #   benar-benar diterima klien (Unbound tidak melaporkan
+        #   servfail/nxdomain di stats ini, jadi pakai frontend dnsdist).
+        "dyn_blocked": _num(data, "dyn-blocked"),
+        "empty_queries": _num(data, "empty-queries"),
+        "frontend_noerror": _num(data, "frontend-noerror"),
+        "frontend_nxdomain": _num(data, "frontend-nxdomain"),
+        "frontend_servfail": _num(data, "frontend-servfail"),
         "raw": data,
     }
 
@@ -381,7 +393,12 @@ def minute_history(conn, minutes=60):
 
 
 def qps_from_history(history):
-    """Hitung QPS dari dua snapshot terakhir (delta counter / delta detik)."""
+    """Hitung QPS dari dua snapshot terakhir (delta counter / delta detik).
+
+    Counter dnsdist me-reset ke 0 tiap restart daemon -- bila snapshot
+    terbaru LEBIH KECIL dari sebelumnya (delta negatif), itu reset, bukan
+    trafik negatif: pakai nilai terbaru sebagai delta (bukan negatif).
+    Bila riwayat kurang dari 2 baris, QPS 0 (belum cukup data)."""
     if len(history) < 2:
         return {"qps": 0.0, "blocked_qps": 0.0}
     a, b = history[-2], history[-1]
@@ -391,7 +408,15 @@ def qps_from_history(history):
     except ValueError:
         return {"qps": 0.0, "blocked_qps": 0.0}
     dt = max(tb - ta, 1)
+    d_total = b["total"] - a["total"]
+    d_blocked = b["blocked"] - a["blocked"]
+    # Counter reset (restart dnsdist): delta negatif -> pakai total
+    # terbaru sebagai perkiraan trafik sejak restart (bukan negatif).
+    if d_total < 0:
+        d_total = b["total"]
+    if d_blocked < 0:
+        d_blocked = b["blocked"]
     return {
-        "qps": round((b["total"] - a["total"]) / dt, 2),
-        "blocked_qps": round((b["blocked"] - a["blocked"]) / dt, 2),
+        "qps": round(d_total / dt, 2),
+        "blocked_qps": round(d_blocked / dt, 2),
     }

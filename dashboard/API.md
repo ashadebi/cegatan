@@ -632,6 +632,41 @@ dig berhasil.
   (dnstap; file `dnstap_aggregates`, ditulis `cegatan-dnstap-collector` tiap
   30 detik, jendela 60 menit). Bila file belum ada atau basi (>5 menit),
   endpoint mengembalikan list kosong + penjelasan, bukan data karangan.
+- **QPS** (`qps` + `blocked_qps` di `/live` dan `/summary`) UTAMA dari
+  dnstap: collector menghitung query 60 detik terakhir / 60 (bucket per
+  detik, ditulis ke `aggregates.json` tiap 30 detik) -- real-time,
+  independen dari kunjungan dashboard. Fallback ke `stats_minute` (delta
+  dua snapshot terakhir / delta detik) bila dnstap belum aktif/basi.
+  Dulu QPS hanya dari `stats_minute` dan tidak jalan normal: riwayat
+  hanya tersimpan saat Ringkasan dibuka (`/live` tidak menyimpan),
+  sehingga gap berjam-jam; counter dnsdist me-reset tiap restart daemon
+  (delta negatif). Kini `/live` juga menyimpan agregat menit (seperti
+  `/summary`), dan `qps_from_history` menangani reset counter (delta
+  negatif -> pakai total terbaru, bukan negatif).
+  Catatan: `blocked` dari dnsdist selalu 0 (blokir via SpoofAction, bukan
+  rule-drop); `blocked_qps` yang benar berasal dari dnstap.
+- **"Terblokir" di Ringkasan/Live/Statistik** juga dari dnstap
+  (`blocked_queries`, jendela 60 menit) + rasio dari jendela yang sama,
+  bukan dari dnsdist rule-drop (selalu 0). `total_queries` tetap total
+  kumulatif dnsdist ("sejak layanan jalan").
+- **"Jumlah record" di kartu Sync** (`last_sync.records`): laporan run
+  sync kini selalu membawa field `records` (sukses = `jumlah_baru`,
+  unchanged = nilai terakhir yang dipertahankan, ditahan = `jumlah_baru`);
+  bila laporan run lama tidak punya angka itu, backend memperkaya dari
+  `sync-status.json` (`records`). Sebelumnya laporan "unchanged" tidak
+  membawa jumlah record sehingga frontend tampil "—".
+- **Halaman Statistik (`/stats/dns`)**: field yang dulu kosong kini
+  diisi dari sumber yang tersedia: perincian qtype (A/AAAA/MX/TXT) dari
+  dnstap (`qtypes`, jendela 60 menit) -- dnsdist web API tidak punya
+  hitungan per qtype; domain terblokir terbanyak dari dnstap
+  (`top_blocked_domains[0]`); penolakan rate limit dari dnsdist
+  `dyn-blocked`; jawaban kosong dari dnsdist `empty-queries`; kode
+  respons (NOERROR/NXDOMAIN/SERVFAIL) dari frontend dnsdist
+  (`frontend-*`) karena Unbound tidak melaporkan servfail/nxdomain di
+  stats ini. Yang TETAP kosong (genuinely tidak tersedia): gagal
+  validasi DNSSEC (Unbound/dnsdist tidak melaporkan bogus), latensi p95
+  (hanya rata-rata), koneksi ke Unbound, ukuran cache (Unbound tidak
+  melaporkan `mem.cache.*`).
 
 ## /metrics (Prometheus)
 

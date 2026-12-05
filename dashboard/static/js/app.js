@@ -360,7 +360,7 @@
         '<div class="card"><h2>Penegakan</h2>' + kv(enforce, [
           ['Query terblokir', ['blocked', 'terblokir']], ['Domain terblokir terbanyak', ['top_blocked_domain'], function (v) { return A.esc(v || '—'); }],
           ['Penolakan ACL', ['acl_refused', 'acl_ditolak']], ['Penolakan rate limit', ['rate_limited']]
-        ]) + '<p class="muted">Domain terblokir terbanyak dan penolakan rate limit tidak tersedia: butuh log per query (belum diaktifkan).</p></div>' +
+        ]) + '<p class="muted">Domain terblokir terbanyak (60 menit terakhir) dan penolakan rate limit diisi dari log per query (dnstap) dan statistik dnsdist; bila dnstap belum aktif, tampil "—".</p></div>' +
         '<div class="card"><h2>Rekursi (Unbound)</h2>' + kv(recursion, [
           ['Query rekursif', ['recursive', 'recursed', 'total']], ['Dijawab dari cache', ['cache_hits', 'cache']],
           ['Rasio cache hit', ['cache_hit_ratio'], function (v) { return A.fmtPct(v); }],
@@ -370,7 +370,7 @@
         '<div class="card"><h2>Hasil / kode respons</h2>' +
         (rcodePairs.length ? '<canvas id="chart-rcodes" class="chart"></canvas>' : '<p class="muted">Sebaran kode respons belum tersedia.</p>') +
         kv(results, [['Jawaban kosong', ['empty', 'no_data']], ['Gagal validasi DNSSEC', ['dnssec_fail', 'dnssec_bogus']]]) +
-        (rcodePairs.length ? '<p class="muted">Hanya SERVFAIL dan NXDOMAIN yang tersedia dari statistik Unbound; sebaran NOERROR penuh butuh log per query.</p>' : '') +
+        (rcodePairs.length ? '<p class="muted">Sebaran kode respons dari frontend dnsdist (yang benar-benar diterima klien). Gagal validasi DNSSEC tidak dilaporkan Unbound maupun dnsdist di setup ini.</p>' : '') +
         '</div>' +
         '<div class="card"><h2>Kinerja</h2>' + kv(perf, [
           ['Latensi rata-rata', ['avg_latency_ms', 'avg_ms'], function (v) { return (v === undefined || v === null ? '—' : v + ' ms'); }],

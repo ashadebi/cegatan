@@ -472,6 +472,16 @@ def top_n(counter, n, key="domain"):
     return [{key: name, "count": count} for name, count in items]
 
 
+_QTYPE_NAMES = {1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR",
+                15: "MX", 16: "TXT", 28: "AAAA", 33: "SRV", 43: "DS",
+                48: "DNSKEY", 65: "HTTPS"}
+
+
+def qtype_name(qtype):
+    """Nama tipe query DNS dari kode numerik; yang tidak dikenal -> 'other'."""
+    return _QTYPE_NAMES.get(int(qtype), "other")
+
+
 class Aggregator:
     """Agregator event query dalam bucket per menit (memori terbatas).
 
@@ -487,6 +497,19 @@ class Aggregator:
         self.blocklist = blocklist
         self.buckets = {}
         self.last_blocked = deque(maxlen=max_recent)
+        # Bucket per detik untuk QPS real-time (jendela 60 detik).
+        # Tiap entri: detik_epoch -> [total, blocked]. Dibatasi 61 detik
+        # (60 detik jendela + 1 detik berjalan) agar memori tetap kecil
+        # walau trafik tinggi -- tidak menyimpan tiap query satu-satu.
+        self.qps_buckets = {}
+        self.qps_window_seconds = 60
+
+    def _qps_bucket(self, second):
+        bucket = self.qps_buckets.get(second)
+        if bucket is None:
+            bucket = [0, 0]
+            self.qps_buckets[second] = bucket
+        return bucket
 
     @staticmethod
     def _count(counter, key):
@@ -500,25 +523,34 @@ class Aggregator:
         bucket = self.buckets.get(minute)
         if bucket is None:
             bucket = {"domains": Counter(), "clients": Counter(),
-                      "blocked": Counter()}
+                      "blocked": Counter(), "qtypes": Counter()}
             self.buckets[minute] = bucket
         return bucket
 
-    def add(self, client, qname, answers=None):
+    def add(self, client, qname, answers=None, qtype=0):
         """Catat satu query selesai (dari CLIENT_QUERY).
 
         Blokir ditentukan via lookup CDB (blocklist), bukan dari jawaban —
         karena CLIENT_QUERY tidak membawa jawaban dan query terblokir
         tidak pernah menghasilkan CLIENT_RESPONSE. Parameter answers
         dipertahankan (opsional) untuk kompatibilitas, tapi tidak dipakai
-        untuk menentukan blokir.
+        untuk menentukan blokir. qtype (numerik DNS) dicatat untuk
+        perincian A/AAAA/MX/TXT di halaman Statistik (dnsdist web API
+        tidak menyediakan hitungan per qtype).
         """
         minute = int(time.time()) // 60
         bucket = self._bucket(minute)
         self._count(bucket["domains"], qname)
         self._count(bucket["clients"], client)
+        if qtype:
+            self._count(bucket["qtypes"], qtype_name(qtype))
+        # Bucket QPS per detik (jendela 60 detik, real-time).
+        second = int(time.time())
+        qb = self._qps_bucket(second)
+        qb[0] += 1
         if self.blocklist is not None and self.blocklist.is_blocked(qname):
             self._count(bucket["blocked"], qname)
+            qb[1] += 1
             self.last_blocked.appendleft({
                 "domain": qname,
                 "client": client,
@@ -541,18 +573,31 @@ class Aggregator:
         domains = Counter()
         clients = Counter()
         blocked = Counter()
+        qtypes = Counter()
         for minute, bucket in self.buckets.items():
             if minute < start:
                 continue
             domains.update(bucket["domains"])
             clients.update(bucket["clients"])
             blocked.update(bucket["blocked"])
+            qtypes.update(bucket.get("qtypes", {}))
+        # QPS real-time: jumlah query 60 detik terakhir / 60.
+        # Bucket per detik di-prune agar tidak tumbuh tanpa batas.
+        now_sec = int(time.time())
+        qps_start = now_sec - self.qps_window_seconds + 1
+        for sec in [s for s in self.qps_buckets if s < qps_start]:
+            del self.qps_buckets[sec]
+        q_total = sum(v[0] for v in self.qps_buckets.values())
+        q_blocked = sum(v[1] for v in self.qps_buckets.values())
         return {
             "ok": True,
             "updated_at": now_iso(),
             "window_minutes": self.window_minutes,
             "total_queries": sum(domains.values()),
             "blocked_queries": sum(blocked.values()),
+            "qps": round(q_total / self.qps_window_seconds, 2),
+            "blocked_qps": round(q_blocked / self.qps_window_seconds, 2),
+            "qtypes": dict(qtypes),
             "top_blocked_domains": top_n(blocked, 10, "domain"),
             "top_clients": top_n(clients, 10, "client"),
             "top_domains": top_n(domains, 10, "domain"),
@@ -663,7 +708,8 @@ def handle_dnstap(payload, agg):
                 parsed = None
     if parsed is None or not parsed["qname"]:
         return
-    agg.add(client, parsed["qname"], parsed["answers"])
+    agg.add(client, parsed["qname"], parsed["answers"],
+            parsed.get("qtype") or 0)
 
 
 def parse_control_content(content):
@@ -1208,6 +1254,25 @@ def run_self_test():
           back.get("ok") is True and back.get("window_minutes") == 60)
     check("JSON round-trip: total/blocked konsisten",
           back.get("total_queries") == 3 and back.get("blocked_queries") == 2)
+
+    # QPS real-time: 3 query dalam 60 detik terakhir -> qps = 3/60 = 0.05,
+    # blocked 2/60 = 0.03. (Ketiga query di atas masuk dalam 60 detik
+    # terakhir karena baru saja ditambahkan ke `agg`.)
+    snap_qps = agg.snapshot()
+    check("QPS: qps == 0.05 (3 query / 60 dtk)",
+          snap_qps.get("qps") == 0.05)
+    check("QPS: blocked_qps == 0.03 (2 terblokir / 60 dtk)",
+          snap_qps.get("blocked_qps") == 0.03)
+    check("QPS: bucket per detik dibatasi (<= 61 entri)",
+          len(agg.qps_buckets) <= 61)
+
+    # Perincian qtype: ketiga query di atas bertipe A (qtype 1) --
+    # 2 stream + 1 asli. (handle_dnstap meneruskan parsed qtype.)
+    check("qtypes: A == 3 (2 stream + 1 asli)",
+          snap_qps.get("qtypes", {}).get("A") == 3)
+    check("qtype_name: 28 -> AAAA, 15 -> MX, 16 -> TXT, 99 -> other",
+          qtype_name(28) == "AAAA" and qtype_name(15) == "MX"
+          and qtype_name(16) == "TXT" and qtype_name(99) == "other")
 
     # Parser DNS langsung: pointer kompresi + qname uppercase dinormalisasi.
     resp = _enc_dns_response("Pornhub.COM", 1,
