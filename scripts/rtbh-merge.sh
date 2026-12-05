@@ -6,7 +6,7 @@
 #                         Diambil dari URL yang dikonfigurasi (boleh kosong /
 #                         belum dikonfigurasi; bila kosong, lapis ini kosong).
 #                         Acuan feed hub lama: 92.690 prefix. Appliance baru
-#                         TIDAK mengambil dari hub dnsbaru.id.
+#                         TIDAK mengambil dari hub lama.
 #   2. domains-isp.conf — 828 IPv4 polos dari domains_isp sebagai /32,
 #                         ditulis sync-domains-isp.sh.
 #   3. custom.conf      — entri custom operator (ditulis dashboard, hanya yang

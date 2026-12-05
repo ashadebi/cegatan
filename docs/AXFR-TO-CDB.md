@@ -166,7 +166,7 @@ Salin script ini ke relay host bila belum ada, lalu jalankan sebagai root.
 
 ```bash
 #!/bin/bash
-# Parse AXFR RPZ Kominfo -> file CDB format DNSBaru (trustpositif.cdb).
+# Parse AXFR RPZ Kominfo -> file CDB format Cegatan (trustpositif.cdb).
 # Dijalankan DI relay host, di ~/kominfo.
 # Input : kominfo-axfr-20261204.zone (AXFR segar dari slave 10.1.1.34)
 # Output: trustpositif.cdb.new (siap gantikan trustpositif.cdb di VM, SETELAH backup)
@@ -305,7 +305,7 @@ jadi tidak konsisten.
 Dari `configs/dnsdist.conf`:
 
 ```lua
-local bl_main = newCDBKVStore("/var/lib/dnsdist/trustpositif.cdb", 300)
+local cdb_main = newCDBKVStore("/var/lib/dnsdist/trustpositif.cdb", 300)
 ```
 
 - Lookup memakai pencocokan **suffix**: `pornhub.com` di CDB berarti

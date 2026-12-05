@@ -50,7 +50,7 @@
 #      hasil parse ditulis juga ke /var/lib/cegatan/custom-ips.txt
 #      (TIDAK masuk CDB — inert untuk dnsdist, bahan RTBH/dashboard).
 #      Lalu panggil merge-blacklist.sh — merge yang membangun SATU
-#      trustpositif.cdb efektif (Kominfo + custom). TIDAK ADA lagi bl_custom.cdb.
+#      trustpositif.cdb efektif (Kominfo + custom). TIDAK ADA lagi CDB custom terpisah.
 #   9. Simpan laporan parsing per run (masuk, domain, IP, prefix, duplikat,
 #      ditolak, karantina, tertahan whitelist).
 #

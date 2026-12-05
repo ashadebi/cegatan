@@ -505,7 +505,7 @@ log):
 ## Layout file
 
 ```
-~/workspace/dnsbaru/cegatan-appliance/      (repo ini)
+cegatan-appliance/      (repo ini)
   install.sh                                installer appliance (Debian 12/13)
   install-relay.sh                          installer relay (dijalankan DI RELAY HOST)
   README.md                                 dokumen ini
@@ -682,7 +682,7 @@ UDP, yang benar untuk produksi).
   induk), sesuai cara dnsdist memblokir; pelacakan asal domain
   (`domain_sources`) juga suffix-aware. `GET /blacklist` dan `POST /dns-test`
   kini memakai SATU CDB efektif + `custom-domains.txt` (tidak ada lagi
-  `bl_custom.cdb` / `cdb_custom` di mana pun).
+  CDB custom terpisah di mana pun).
 - Helper sync-custom kini menerima argumen `[nama-sumber]` (mode satu
   sumber): hanya sumber itu yang diunduh ulang; daftar sumber lain yang
   sudah ada tetap dipakai saat gabungan dibangun. Nama tidak ditemukan

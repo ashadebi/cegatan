@@ -53,7 +53,7 @@ rtbh_domains_isp = /etc/bird/rtbh-sources/domains-isp.conf
 rtbh_merged = /etc/bird/kominfo_blackhole.conf
 custom_sources = /etc/cegatan/custom-sources.json
 cdb_main = /var/lib/dnsdist/trustpositif.cdb
-# SATU file efektif: tidak ada lagi cdb_custom/bl_custom.cdb — entri
+# SATU file efektif: tidak ada lagi CDB custom terpisah — entri
 # custom digabung ke trustpositif.cdb oleh merge-blacklist.sh.
 # Opsional (punya default): direktori file daftar per sumber untuk
 # merge + pelacakan asal, dan log rebuild merge manual.
@@ -275,7 +275,7 @@ dicatat di audit log.
 ### Blacklist — merge gabungan (SATU file efektif trustpositif.cdb)
 
 Blacklist dnsdist punya 2 metode yang saling melengkapi dan mengarah ke
-**SATU file efektif `trustpositif.cdb`** (tidak ada lagi `bl_custom.cdb`
+**SATU file efektif `trustpositif.cdb`** (tidak ada lagi CDB custom
 terpisah): (1) otomatis — relay tarik AXFR slave Kominfo, parse, bangun
 CDB (serial-triggered); (2) manual — operator isi URL blacklist di
 dashboard, dashboard unduh lalu parse dengan aturan yang sama. Keduanya

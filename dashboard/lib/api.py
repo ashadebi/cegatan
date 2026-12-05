@@ -942,7 +942,7 @@ class API:
         self._need_login(user)
         main = self.config.get("paths", "cdb_main", "/var/lib/dnsdist/trustpositif.cdb")
         # SATU file efektif trustpositif.cdb (Kominfo + custom digabung merge).
-        # TIDAK ada lagi bl_custom.cdb: info "custom" di bawah diambil dari
+        # TIDAK ada lagi CDB custom terpisah: info "custom" di bawah diambil dari
         # daftar gabungan custom (lists/custom-domains.txt) + manifest merge.
         custom_list = self.config.get(
             "paths", "custom_domains",
