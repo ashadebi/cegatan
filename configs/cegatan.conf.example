@@ -17,7 +17,7 @@
 #   [kominfo]     = sync blacklist dari slave Kominfo
 #   [domains_isp] = sync file domains_isp Komdigi
 #   [custom]      = sync blacklist custom
-#   [relay]       = relay vsaas -> slave Kominfo (install-relay.sh)
+#   [relay]       = relay host -> slave Kominfo (install-relay.sh)
 # Nilai yang tidak diisi memakai default kode (lihat dashboard/lib/db.py
 # dan scripts/lib/common.sh); bagian [relay] slave_host WAJIB diisi
 # bila sync-kominfo dijalankan dari mesin ini (relay maupun lokal).
@@ -41,7 +41,7 @@ rtbh_kominfo = /etc/bird/rtbh-sources/kominfo.conf
 rtbh_domains_isp = /etc/bird/rtbh-sources/domains-isp.conf
 rtbh_merged = /etc/bird/kominfo_blackhole.conf
 custom_sources = /etc/cegatan/custom-sources.json
-cdb_main = /var/lib/dnsdist/bl_isp.cdb
+cdb_main = /var/lib/dnsdist/trustpositif.cdb
 # SATU file efektif: tidak ada lagi CDB custom terpisah. Semua domain
 # (Kominfo + custom) digabung merge-blacklist.sh ke cdb_main.
 # lists_dir: daftar domain per sumber (satu file per sumber) --
@@ -145,10 +145,10 @@ default_community = 65001:666
 # KUNCI YANG DIBACA SCRIPT dari bagian ini: zone_file, domains_file,
 # merge_script, drop_threshold_pct. Koneksi ke slave (host/user/key/port)
 # dibaca dari bagian [relay] di bawah -- BUKAN dari sini (script membaca
-# [relay] untuk koneksi, baik saat jalan di vsaas maupun di appliance).
+# [relay] untuk koneksi, baik saat jalan di host relay maupun di appliance).
 # MODEL SATU FILE: script ini menulis DAFTAR DOMAIN bersih ke
 # domains_file di bawah (di lists_dir), lalu memanggil merge_script;
-# merge yang membangun SATU bl_isp.cdb efektif. Script ini TIDAK lagi
+# merge yang membangun SATU trustpositif.cdb efektif. Script ini TIDAK lagi
 # menulis CDB langsung (tidak ada lagi cdb_file/cdb_input di sini).
 [kominfo]
 zone_file = /var/lib/cegatan/kominfo.zone
@@ -174,7 +174,7 @@ merge_script = /opt/cegatan/scripts/rtbh-merge.sh
 # custom-sources.json (ditulis dashboard, menu Blacklist custom).
 # MODEL SATU FILE (baru): script ini menulis DAFTAR DOMAIN gabungan
 # sumber custom aktif ke list_file di bawah, lalu memanggil
-# merge-blacklist.sh; merge yang membangun SATU bl_isp.cdb efektif.
+# merge-blacklist.sh; merge yang membangun SATU trustpositif.cdb efektif.
 # IP/CIDR hasil parse TIDAK masuk CDB (inert untuk dnsdist) -- disimpan
 # di ips_file untuk opsi RTBH.
 [custom]
@@ -191,16 +191,16 @@ drop_threshold_pct = 20
 growth_threshold_pct = 100
 
 # ----------------------------------------------------------------- relay
-# Relay vsaas -> slave Kominfo (DIPASANG DI VSAAS oleh install-relay.sh,
+# Relay host -> slave Kominfo (DIPASANG DI HOST RELAY oleh install-relay.sh,
 # BUKAN di appliance). Bagian ini DIBACA sync-kominfo-axfr.sh untuk
-# koneksi slave + tujuan push -- baik saat jalan di vsaas (relay) maupun
+# koneksi slave + tujuan push -- baik saat jalan di host relay (relay) maupun
 # di appliance (sync langsung, bila diaktifkan).
 # Kunci yang dibaca script:
 #   slave_host/slave_user/slave_zone/slave_ssh_key/slave_ssh_port :
 #     mesin slave Kominfo. slave_ssh_key kosong = pakai key default SSH
-#     (~/.ssh/id_rsa); di vsaas key itu SUDAH ada dan bekerja.
+#     (~/.ssh/id_rsa); di host relay key itu SUDAH ada dan bekerja.
 #   appliance_host/appliance_user/appliance_ssh_key :
-#     tujuan push (VM appliance) + key SSH vsaas -> appliance.
+#     tujuan push (VM appliance) + key SSH host relay -> appliance.
 #     appliance_ssh_key kosong = key default SSH.
 #   appliance_domains_file : file daftar di APPLIANCE yang ditimpa push
 #     (lalu merge dijalankan DI appliance oleh script relay itu sendiri).
@@ -209,11 +209,11 @@ growth_threshold_pct = 100
 #   status_file : status JSON terakhir (dibaca dashboard; juga didorong
 #     ke appliance tiap jalan).
 #   relay_ssh_key : key yang DIBUAT DI APPLIANCE untuk SSH appliance ->
-#     vsaas (dipakai tombol "Sync sekarang" dashboard; pubkey-nya harus
-#     ada di /root/.ssh/authorized_keys di vsaas).
+#     host relay (dipakai tombol "Sync sekarang" dashboard; pubkey-nya harus
+#     ada di ~/.ssh/authorized_keys di host relay).
 #   TIDAK ada lagi kunci list_staging_file / cdb_staging_file: push daftar
 #   + picu merge dilakukan script relay itu sendiri; CDB TIDAK pernah
-#   didorong dari vsaas (satu-satunya penulis bl_isp.cdb adalah
+#   didorong dari host relay (satu-satunya penulis trustpositif.cdb adalah
 #   merge-blacklist.sh DI appliance).
 [relay]
 slave_host = 10.1.1.34

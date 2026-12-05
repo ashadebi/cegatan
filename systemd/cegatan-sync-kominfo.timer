@@ -1,6 +1,6 @@
 # cegatan-sync-kominfo.timer -- tiap 6 jam
 # Lihat cegatan-sync-kominfo.service: timer ini HANYA diaktifkan bila
-# appliance sync langsung ke slave. Bila memakai relay vsaas, timer ini
+# appliance sync langsung ke slave. Bila memakai relay host, timer ini
 # tetap terpasang tapi NONAKTIF (install.sh menanyakannya).
 
 [Unit]

@@ -13,7 +13,7 @@ Inti layanan — dibangun dari nol, **tanpa memakai kode/binary zet-dns**:
 | **Unbound** (127.0.0.1:5353) | Rekursor di belakang dnsdist. DNSSEC penuh, cache + prefetch. Hanya menerima query dari dnsdist. |
 | **BIRD2** (AS 65001, port 179) | Penampung route blackhole statis + sesi BGP pasif ke router. Export hanya tabel RTBH. |
 | **Dashboard** (port 8080) | Web UI operator: ringkasan, monitor, ACL, blacklist, whitelist, RTBH, metrik, uji DNS, log/audit, sistem. |
-| **Sync** (timer systemd) | Tarik daftar Kominfo (via relay vsaas), unduh domains_isp Komdigi, sync blacklist custom, gabung RTBH. |
+| **Sync** (timer systemd) | Tarik daftar Kominfo (via relay host), unduh domains_isp Komdigi, sync blacklist custom, gabung RTBH. |
 
 ## Arsitektur dan alur data
 
@@ -25,7 +25,7 @@ Klien (jaringan pelanggan / manajemen)
 │ ACL (default-deny, /etc/dnsdist/acl.conf)               │
 │  → whitelist (SuffixMatch, /etc/dnsdist/whitelist.lua)  │
 │       cocok → teruskan ke recursor (lewati CDB)         │
-│  → lookup bl_isp.cdb (SATU file, reload tiap 300 dtk)   │
+│  → lookup trustpositif.cdb (SATU file, reload tiap 300 dtk)   │
 │       cocok (nama / suffix) → CNAME lamanlabuh...       │
 │  → tidak cocok → teruskan ke recursor                   │
 └───────────────┬────────────────────────┬────────────────┘
@@ -39,16 +39,16 @@ Alur blacklist (SATU file efektif — lihat "Blacklist: dua metode + satu file")
 
 ```
 Slave Kominfo (10.1.1.34, zone trustpositifkominfo)
-        │  AXFR via SSH (hanya vsaas yang bisa)
+        │  AXFR via SSH (hanya relay host yang bisa)
         ▼
-vsaas (relay, timer tiap 30 menit, serial-triggered)
+relay host (timer tiap 30 menit, serial-triggered)
         │  scp daftar + picu merge DI appliance
         ▼
 Appliance: /var/lib/cegatan/lists/kominfo-domains.txt ──┐
 Appliance: /var/lib/cegatan/lists/custom-domains.txt ───┼─► merge-blacklist.sh
                                                          │   (dedup, manifest)
                                                          ▼
-                                              /var/lib/dnsdist/bl_isp.cdb
+                                              /var/lib/dnsdist/trustpositif.cdb
                                               (dnsdist baca ulang tiap 300 dtk)
 ```
 
@@ -72,7 +72,7 @@ Entri custom (dashboard, menu RTBH) ────┼─► /etc/bird/rtbh-sources
   **Ubuntu ditolak installer** — layout paket dan nama service berbeda.
 - IP manajemen statis + akses internet saat instalasi (apt).
 - Akses root.
-- Untuk relay: mesin vsaas (Debian 12/13) dengan key SSH ke slave Kominfo.
+- Untuk relay: mesin relay host (Debian 12/13) dengan key SSH ke slave Kominfo.
 
 ## Instalasi (appliance)
 
@@ -93,7 +93,7 @@ lihat header `install.sh`):
 | URL domains_isp | `https://trustpositif.komdigi.go.id/assets/db/domains_isp` | |
 | Username admin dashboard | `admin` | |
 | Password admin dashboard | *(ditanya tanpa echo, 2x)* | **Minimal 12 karakter**; ditolak bila sama dengan username/`admin`/`cegatan`. Disalurkan ke `--create-admin` via file sementara mode 600 (bukan env/argv — lihat "Keamanan"). |
-| Sync-kominfo langsung? | `tidak` | Default **tidak** — pakai relay vsaas |
+| Sync-kominfo langsung? | `tidak` | Default **tidak** — pakai relay host |
 
 Yang dilakukan installer (idempotent — aman dijalankan ulang):
 
@@ -139,10 +139,10 @@ Yang dilakukan installer (idempotent — aman dijalankan ulang):
    (`root:unbound`, 664 — pernah gagal *Permission denied* saat 660).
    Kunci **kontrol** Unbound (`unbound_control.key`/`.pem`) ditegakkan
    **600 `root:root`**; kunci server tidak diubah (dibaca daemon).
-10. Buat key relay appliance → vsaas (`/etc/cegatan/relay_ssh_key`,
+10. Buat key relay appliance → relay host (`/etc/cegatan/relay_ssh_key`,
     ed25519, 600, milik `cegatan`); pubkey dicetak di akhir instalasi.
     Pasang juga gate paksa relay (`/opt/cegatan/bin/cegatan-relay-gate`,
-    755) untuk key relay vsaas → appliance (lihat "Prasyarat SSH").
+    755) untuk key relay host → appliance (lihat "Prasyarat SSH").
 11. Generate **password BGP** acak (base64 24 byte dari `/dev/urandom`,
     simpan di `/etc/bird/bgp_password`, **600 `root:root`**) +
     substitusikan ke `bird.conf` sebagai `password "..."`; tulis
@@ -214,42 +214,42 @@ reload layanan terkait.
 | Jaringan manajemen | `[metrics]` `allowlist`, `[rtbh]` `mgmt_networks`, ACL DNS | Jaringan pelanggan **tidak boleh** ada di allowlist Prometheus. |
 | IP yang dilindungi RTBH | `[rtbh]` `service_ips`, `sinkhole_ips` | IP layanan sendiri + IP sinkhole tidak boleh masuk RTBH. |
 
-## Sinkronisasi otomatis slave Kominfo (relay vsaas)
+## Sinkronisasi otomatis slave Kominfo (relay host)
 
 ### Kenapa perlu relay
 
 Zone `trustpositifkominfo` hidup di mesin slave Kominfo (`10.1.1.34`,
 BIND 9.8.4-rpz2, serial 26120400 per 2026-12-04). Appliance/VM **tidak
 ada di allow-transfer** zone itu — `dig AXFR` langsung dari appliance
-**ditolak** slave. Satu-satunya jalan: vsaas, yang sudah punya key SSH ke
-slave. Relay di vsaas yang menarik zone, lalu mendorong hasilnya ke
+**ditolak** slave. Satu-satunya jalan: relay host, yang sudah punya key SSH ke
+slave. Relay host yang menarik zone, lalu mendorong hasilnya ke
 appliance.
 
 ```
 slave Kominfo 10.1.1.34 (BIND, zone trustpositifkominfo)
         │  SSH (root) + dig AXFR @127.0.0.1 DI slave
         ▼
-vsaas (timer cegatan-relay-kominfo, tiap 30 menit)
+relay host (timer cegatan-relay-kominfo, tiap 30 menit)
   1. cek serial SOA → bila sama: berhenti (unchanged, tanpa AXFR)
   2. bila berubah/--force: AXFR → parse → kominfo-domains.txt
   3. tulis status JSON (lokal + dorong ke appliance)
         │  scp daftar + ssh picu merge DI appliance
         ▼
-appliance: merge-blacklist.sh → SATU bl_isp.cdb → dnsdist (reload 300 dtk)
+appliance: merge-blacklist.sh → SATU trustpositif.cdb → dnsdist (reload 300 dtk)
 ```
 
-### Memasang relay (di vsaas)
+### Memasang relay (di relay host)
 
 ```bash
-# Sebagai root DI VSAAS, dari root repo cegatan-appliance:
+# Sebagai root DI RELAY HOST, dari root repo cegatan-appliance:
 ./install-relay.sh
 ```
 
 Installer relay menanyakan slave (default `10.1.1.34`, user `root`, zone
-`trustpositifkominfo`, key default `/root/.ssh/id_rsa` bila ada) dan
+`trustpositifkominfo`, key default `~/.ssh/id_rsa` bila ada) dan
 appliance tujuan (host **wajib diisi**, user `root`, port `22`, key
-default **key khusus relay** `/root/.ssh/cegatan-relay-appliance` yang
-dibuat installer ini — bukan `/root/.ssh/id_rsa` umum). Nilai host/user
+default **key khusus relay** `~/.ssh/cegatan-relay-appliance` yang
+dibuat installer ini — bukan `~/.ssh/id_rsa` umum). Nilai host/user
 divalidasi (zone hanya `[A-Za-z0-9.-]`, tolak awalan `-` dan karakter
 shell), mode private key ditolak bila lebih longgar dari 600, dan host
 key slave + appliance **dipin** via `ssh-keyscan` + konfirmasi
@@ -257,12 +257,12 @@ fingerprint (bukan `StrictHostKeyChecking=accept-new`). Lalu:
 
 1. Install paket relay saja (`dnsutils tinycdb curl ca-certificates
    python3 openssh-client`) — **tanpa** dnsdist/unbound/bird2.
-2. Verifikasi SSH vsaas → slave (dig SOA di slave) dan vsaas → appliance
+2. Verifikasi SSH relay host → slave (dig SOA di slave) dan relay host → appliance
    (tulis direktori state). Gagal = instalasi berhenti dengan instruksi.
 3. Deploy script relay + `lib/common.sh` ke `/opt/cegatan/scripts/`.
-4. Tulis `/etc/cegatan/cegatan.conf` (vsaas) bagian `[general]`, `[kominfo]`,
+4. Tulis `/etc/cegatan/cegatan.conf` (relay host) bagian `[general]`, `[kominfo]`,
    `[relay]` (backup dulu bila ada) — mode **640 `root:root`**;
-   `/var/lib/cegatan` di vsaas mode **750**.
+   `/var/lib/cegatan` di relay host mode **750**.
 5. Deploy `cegatan-relay-kominfo.service` + `.timer` ke
    `/etc/systemd/system` **apa adanya** (salin; tidak ada token
    `@...@` yang disubstitusi — unit membaca semua parameter dari
@@ -273,38 +273,38 @@ fingerprint (bukan `StrictHostKeyChecking=accept-new`). Lalu:
 
 ### Prasyarat SSH tiga arah (langkah demi langkah)
 
-**(a) vsaas → slave Kominfo** — vsaas sudah punya `/root/.ssh/id_rsa`
-(RSA 4096). Verifikasi dari vsaas:
+**(a) relay host → slave Kominfo** — relay host sudah punya `~/.ssh/id_rsa`
+(RSA 4096). Verifikasi dari relay host:
 
 ```bash
 ssh root@10.1.1.34
-# atau, bila ada alias host di /root/.ssh/config: ssh kominfo-slave
+# atau, bila ada alias host di ~/.ssh/config: ssh kominfo-slave
 # lalu, di slave: dig +tcp +short SOA trustpositifkominfo @127.0.0.1
 ```
 
-Bila belum ada akses: pasang pubkey vsaas ke slave
-(`cat /root/.ssh/id_rsa.pub` di vsaas → tempel ke
-`/root/.ssh/authorized_keys` di slave, user `root`). Perhatian: slave
+Bila belum ada akses: pasang pubkey relay host ke slave
+(`cat ~/.ssh/id_rsa.pub` di relay host → tempel ke
+`~/.ssh/authorized_keys` di slave, user `root`). Perhatian: slave
 memakai OpenSSH 6.0p1 (Debian 7) yang butuh ssh-rsa SHA1 — blok `Host
-kominfo-slave` di `/root/.ssh/config` vsaas sudah mengaturnya; jangan
+kominfo-slave` di `~/.ssh/config` relay host sudah mengaturnya; jangan
 hapus blok itu.
 
-**(b) vsaas → VM appliance** (untuk dorong daftar + picu merge):
+**(b) relay host → VM appliance** (untuk dorong daftar + picu merge):
 
 Key yang dipakai adalah key **khusus relay** yang dibuat
-`install-relay.sh` (`/root/.ssh/cegatan-relay-appliance`, ed25519, 600)
-— **bukan** `/root/.ssh/id_rsa` umum vsaas. Daftarkan pubkey-nya DI
+`install-relay.sh` (`~/.ssh/cegatan-relay-appliance`, ed25519, 600)
+— **bukan** `~/.ssh/id_rsa` umum relay host. Daftarkan pubkey-nya DI
 APPLIANCE dengan `command=` paksa ke gate relay (gate terpasang
 `install.sh` di `/opt/cegatan/bin/cegatan-relay-gate`):
 
 ```bash
-# Di vsaas, tampilkan pubkey relay khusus:
-cat /root/.ssh/cegatan-relay-appliance.pub
-# Di appliance (root), tambahkan ke /root/.ssh/authorized_keys:
-echo 'command="/opt/cegatan/bin/cegatan-relay-gate",no-port-forwarding,no-agent-forwarding,no-pty,from="<IP-VSAAS>",restrict <ISI-PUBKEY-DI-ATAS>' >> /root/.ssh/authorized_keys
+# Di relay host, tampilkan pubkey relay khusus:
+cat ~/.ssh/cegatan-relay-appliance.pub
+# Di appliance (root), tambahkan ke ~/.ssh/authorized_keys:
+echo 'command="/opt/cegatan/bin/cegatan-relay-gate",no-port-forwarding,no-agent-forwarding,no-pty,from="<IP-RELAY>",restrict <ISI-PUBKEY-DI-ATAS>' >> ~/.ssh/authorized_keys
 ```
 
-Ganti `<IP-VSAAS>` dengan IP vsaas. Gate hanya mengizinkan 5 perintah
+Ganti `<IP-RELAY>` dengan IP relay host. Gate hanya mengizinkan 5 perintah
 yang dipakai `sync-kominfo-axfr.sh` (scp daftar, scp status, mkdir,
 merge dengan validasi sha256) — key ini **bukan** shell root ke
 appliance; perintah lain ditolak. **Penting:** gate hanya bekerja
@@ -312,25 +312,25 @@ dengan scp mode **legacy** — script relay harus memakai `scp -O`
 (scp modern/SFTP tidak membawa `SSH_ORIGINAL_COMMAND` sehingga gate
 menolaknya).
 
-Verifikasi dari vsaas: `ssh -i /root/.ssh/cegatan-relay-appliance
+Verifikasi dari relay host: `ssh -i ~/.ssh/cegatan-relay-appliance
 root@<IP-APPLIANCE> 'mkdir -p /var/lib/cegatan && test -w
 /var/lib/cegatan'` harus sukses tanpa password (BatchMode).
 
-**(c) appliance → vsaas** (tombol "Sync sekarang" manual dari dashboard;
+**(c) appliance → relay host** (tombol "Sync sekarang" manual dari dashboard;
 key sudah dibuat `install.sh` di appliance):
 
 ```bash
 # Di appliance, tampilkan pubkey (juga dicetak di akhir install.sh):
 cat /etc/cegatan/relay_ssh_key.pub
-# Di vsaas (root), tambahkan ke authorized_keys dengan command= paksa
-# (key ini HANYA boleh memicu sync, bukan shell root ke vsaas):
-echo 'command="/opt/cegatan/scripts/sync-kominfo-axfr.sh --force",no-port-forwarding,no-agent-forwarding,no-pty,from="<IP-APPLIANCE>",restrict <ISI-PUBKEY-DI-ATAS>' >> /root/.ssh/authorized_keys
+# Di relay host (root), tambahkan ke authorized_keys dengan command= paksa
+# (key ini HANYA boleh memicu sync, bukan shell root ke relay host):
+echo 'command="/opt/cegatan/scripts/sync-kominfo-axfr.sh --force",no-port-forwarding,no-agent-forwarding,no-pty,from="<IP-APPLIANCE>",restrict <ISI-PUBKEY-DI-ATAS>' >> ~/.ssh/authorized_keys
 ```
 
 `command=` di atas **harus sama persis** dengan yang dikirim tombol sync
 dashboard: `"<relay_script> --force"` (lihat `[relay] relay_script` di
 `cegatan.conf`; nilai bawaan dashboard adalah
-`relay-sync-kominfo.sh` — pastikan file itu ada di vsaas atau set
+`relay-sync-kominfo.sh` — pastikan file itu ada di relay host atau set
 `relay_script` ke `sync-kominfo-axfr.sh`).
 
 Path key tercatat di `cegatan.conf` bagian `[relay]` `relay_ssh_key`
@@ -339,7 +339,7 @@ Path key tercatat di `cegatan.conf` bagian `[relay]` `relay_ssh_key`
 ### Verifikasi relay
 
 ```bash
-# Di vsaas:
+# Di relay host:
 # Cek serial + apakah sync akan jalan (tanpa AXFR, tanpa ubah apa pun):
 /opt/cegatan/scripts/sync-kominfo-axfr.sh --check-only
 # Paksa sync penuh (abaikan serial):
@@ -375,17 +375,17 @@ dig @127.0.0.1 pornhub.com +short   # harus: lamanlabuh.aduankonten.id.
 
 | Gejala | Periksa |
 |---|---|
-| `slave_reachable: false` | `ssh root@10.1.1.34` manual dari vsaas; key + blok Host di `/root/.ssh/config` vsaas; slave hidup? |
+| `slave_reachable: false` | `ssh root@10.1.1.34` manual dari relay host; key + blok Host di `~/.ssh/config` relay host; slave hidup? |
 | Serial tidak berubah tapi file tidak datang | Itu normal: serial sama = tidak ada AXFR (unchanged). Paksa dengan `--force` untuk uji. |
 | Status `failed`, `last_error` terisi | Baca pesannya; `journalctl -u cegatan-relay-kominfo.service -n 100`; cek pagar jumlah (`.held`). |
-| Daftar sampai di appliance tapi CDB tidak berubah | `merge-blacklist.sh` ada di appliance? (`ls /opt/cegatan/scripts/`). Bila belum ada, relay TIDAK punya fallback dorong CDB (dihapus saat integrasi — satu-satunya penulis `bl_isp.cdb` adalah merge): pasang merge lalu jalankan ulang relay. Bila merge ada, baca log merge di appliance (`journalctl -u cegatan-rtbh-merge` / `/var/log/cegatan/`) — kemungkinan pagar jumlah menahan (exit 2). |
-| `systemctl start` relay gagal di push | SSH vsaas → appliance (b) di atas; `authorized_keys` appliance; port SSH appliance. |
+| Daftar sampai di appliance tapi CDB tidak berubah | `merge-blacklist.sh` ada di appliance? (`ls /opt/cegatan/scripts/`). Bila belum ada, relay TIDAK punya fallback dorong CDB (dihapus saat integrasi — satu-satunya penulis `trustpositif.cdb` adalah merge): pasang merge lalu jalankan ulang relay. Bila merge ada, baca log merge di appliance (`journalctl -u cegatan-rtbh-merge` / `/var/log/cegatan/`) — kemungkinan pagar jumlah menahan (exit 2). |
+| `systemctl start` relay gagal di push | SSH relay host → appliance (b) di atas; `authorized_keys` appliance; port SSH appliance. |
 
 ### Opsi masa depan: mode push/NOTIFY dari slave (BELUM diimplementasikan)
 
 Saat ini relay **polling serial tiap 30 menit** — slave tidak memberi tahu
 bila zone berubah. Opsi masa depan: slave mengirim NOTIFY (atau hook
-pasca-update zone) ke vsaas, lalu vsaas langsung menjalankan sync tanpa
+pasca-update zone) ke relay host, lalu relay host langsung menjalankan sync tanpa
 menunggu timer. Opsi ini **belum diimplementasikan** dan butuh akses
 konfigurasi BIND di slave (bukan wewenang appliance). Sampai ada keputusan
 itu, polling serial tetap mekanismenya.
@@ -397,14 +397,14 @@ itu, polling serial tetap mekanismenya.
 
 ## Blacklist: dua metode + satu file
 
-Hanya ada **SATU** file blacklist efektif: `/var/lib/dnsdist/bl_isp.cdb`.
+Hanya ada **SATU** file blacklist efektif: `/var/lib/dnsdist/trustpositif.cdb`.
 Semua sumber digabung (dedup) oleh `merge-blacklist.sh` menjadi file itu;
 dnsdist hanya membaca file itu (satu lookup CDB, reload tiap 300 detik).
 Tidak ada lagi CDB custom terpisah.
 
-### Metode 1 — otomatis (relay vsaas, Kominfo)
+### Metode 1 — otomatis (relay host, Kominfo)
 
-Relay vsaas tarik AXFR slave Kominfo (serial-triggered) → parse → daftar
+relay host tarik AXFR slave Kominfo (serial-triggered) → parse → daftar
 Kominfo (`/var/lib/cegatan/lists/kominfo-domains.txt`) → dorong ke
 appliance → merge. Lihat bagian relay di atas.
 
@@ -507,7 +507,7 @@ log):
 ```
 ~/workspace/dnsbaru/cegatan-appliance/      (repo ini)
   install.sh                                installer appliance (Debian 12/13)
-  install-relay.sh                          installer relay (dijalankan DI VSAAS)
+  install-relay.sh                          installer relay (dijalankan DI RELAY HOST)
   README.md                                 dokumen ini
   configs/
     dnsdist.conf                            Lua dnsdist (satu lookup CDB)
@@ -520,7 +520,7 @@ log):
     cegatan-sync-domains-isp.service/.timer harian 03:30
     cegatan-rtbh-merge.service/.timer       tiap 6 jam (:30) + setelah sync-domains-isp
     cegatan-sync-custom.service/.timer      harian 05:00
-    cegatan-relay-kominfo.service/.timer    tiap 30 menit (DIPASANG DI VSAAS)
+    cegatan-relay-kominfo.service/.timer    tiap 30 menit (DIPASANG DI RELAY HOST)
   scripts/          (milik subagent sync -- JANGAN edit di sini)
   dashboard/        (milik subagent dashboard -- JANGAN edit di sini)
 
@@ -539,10 +539,10 @@ Di appliance setelah instalasi:
   /etc/bird/rtbh-sources/{kominfo,domains-isp,custom}.conf
   /etc/cegatan/cegatan.conf                 config utama (640 root:cegatan)
   /etc/cegatan/custom-sources.json          sumber blacklist custom (ditulis dashboard)
-  /etc/cegatan/relay_ssh_key                key appliance -> vsaas (600 cegatan)
-  /opt/cegatan/bin/cegatan-relay-gate       gate paksa key relay vsaas -> appliance
+  /etc/cegatan/relay_ssh_key                key appliance -> relay host (600 cegatan)
+  /opt/cegatan/bin/cegatan-relay-gate       gate paksa key relay host -> appliance
   /etc/nftables.conf                        firewall host (ditulis install.sh)
-  /var/lib/dnsdist/bl_isp.cdb               SATU blacklist efektif (644)
+  /var/lib/dnsdist/trustpositif.cdb               SATU blacklist efektif (644)
   /var/lib/cegatan/lists/                   daftar per sumber + merge-manifest.json
   /var/lib/cegatan/sync-status.json         status sync Kominfo terakhir (dari relay)
   /var/lib/cegatan/kominfo.zone             file zona terakhir (bila sync lokal)
@@ -552,15 +552,15 @@ Di appliance setelah instalasi:
   /etc/sudoers.d/cegatan-dashboard          sudoers dashboard (visudo-validated)
   /var/log/cegatan/                         log script sync
 
-Di vsaas setelah install-relay.sh:
+Di relay host setelah install-relay.sh:
   /opt/cegatan/scripts/sync-kominfo-axfr.sh script relay (755)
   /etc/cegatan/cegatan.conf                 config relay ([general]/[kominfo]/[relay], 640 root:root)
-  /root/.ssh/cegatan-relay-appliance        key khusus relay vsaas -> appliance (600)
-  /root/.ssh/cegatan-relay-known-hosts      host key slave + appliance yang dipin
+  ~/.ssh/cegatan-relay-appliance        key khusus relay host -> appliance (600)
+  ~/.ssh/cegatan-relay-known-hosts      host key slave + appliance yang dipin
   /var/lib/cegatan/lists/kominfo-domains.txt  daftar staging (di-push)
   /var/lib/cegatan/kominfo-serial          serial SOA terakhir yang di-sync
   /var/lib/cegatan/sync-status.json         status JSON terakhir
-  /var/lib/cegatan/bl_isp.cdb              staging (hanya fallback darurat)
+  /var/lib/cegatan/trustpositif.cdb              staging (hanya fallback darurat)
 ```
 
 ## Operasional harian
@@ -588,7 +588,7 @@ birdc show route table rtbh4 | head
 systemctl start cegatan-sync-domains-isp
 systemctl start cegatan-rtbh-merge
 systemctl start cegatan-sync-custom
-# Relay (di vsaas):
+# Relay (di relay host):
 systemctl start cegatan-relay-kominfo.service
 
 # Log:
@@ -600,7 +600,7 @@ journalctl -u cegatan-sync-kominfo -u cegatan-sync-domains-isp -u cegatan-rtbh-m
 
 | Gejala | Penyebab umum + perbaikan |
 |---|---|
-| dnsdist tidak membaca CDB / blacklist tidak jalan | (1) Mode file: CDB **harus 644** (`chmod 644 /var/lib/dnsdist/bl_isp.cdb`); (2) direktori `/var/lib/dnsdist` **harus 755** (traversal `_dnsdist`) — bila 750/700, refresh 300 detik gagal diam-diam dan blacklist jadi basi; (3) `ls -l /var/lib/dnsdist/bl_isp.cdb` + `runuser -u _dnsdist -- cdb -q /var/lib/dnsdist/bl_isp.cdb pornhub.com` (harap rc=0). |
+| dnsdist tidak membaca CDB / blacklist tidak jalan | (1) Mode file: CDB **harus 644** (`chmod 644 /var/lib/dnsdist/trustpositif.cdb`); (2) direktori `/var/lib/dnsdist` **harus 755** (traversal `_dnsdist`) — bila 750/700, refresh 300 detik gagal diam-diam dan blacklist jadi basi; (3) `ls -l /var/lib/dnsdist/trustpositif.cdb` + `runuser -u _dnsdist -- cdb -q /var/lib/dnsdist/trustpositif.cdb pornhub.com` (harap rc=0). |
 | dnsdist gagal start, port 53 dipakai | `ss -lunp \| grep ':53'` — bila systemd-resolved, lihat catatan di "Instalasi". |
 | dnsdist --check-config gagal sebagai `_dnsdist` tapi lolos sebagai root | Periksa mode `acl.conf`/`whitelist.lua` (harus **640**, milik `cegatan:_dnsdist`) dan `/var/lib/dnsdist` (755). Periksa juga direktori `/etc/dnsdist` (775 `root:cegatan` — dashboard menulis temp file di sana). |
 | BIRD: tabel `rtbh4` kosong padahal file gabungan berisi route | Nexthop `192.0.2.1` tidak on-link: `ip address show dev lo \| grep 192.0.2.1` — bila kosong, `ip address add 192.0.2.1/32 dev lo` + periksa drop-in `/etc/systemd/system/bird.service.d/cegatan.conf`, lalu `systemctl restart bird`. |
@@ -693,7 +693,7 @@ UDP, yang benar untuk produksi).
 - Unit relay `cegatan-relay-kominfo.service` TIDAK lagi punya
   `ExecStartPost` (push + merge kini dilakukan script relay itu sendiri)
   dan fallback dorong CDB langsung DIHAPUS — satu-satunya penulis
-  `bl_isp.cdb` adalah `merge-blacklist.sh` di appliance. Kunci config mati
+  `trustpositif.cdb` adalah `merge-blacklist.sh` di appliance. Kunci config mati
   (`list_staging_file`, `cdb_staging_file`, `cdb_file` relay) juga dihapus
   dari `cegatan.conf.example` + `install-relay.sh`; `main_domains_file`
   di `[custom]` diperbaiki ke `lists/kominfo-domains.txt`.
@@ -799,7 +799,7 @@ UDP, yang benar untuk produksi).
   ke ACL via dashboard, tambahkan juga ke set `dns_clients`
   (`nft add element inet cegatan dns_clients { <CIDR> }`) — kalau tidak,
   firewall akan menolak query dari subnet itu meski ACL mengizinkan.
-  vsaas **tidak** dipasangi firewall oleh installer relay (host bersama
+  relay host **tidak** dipasangi firewall oleh installer relay (host bersama
   dengan layanan lain — aturan host berisiko memblokir layanan lain).
 - **Rate limit per klien (M7):** dynamic blocks — 200 qps selama 10
   detik → blok 60 detik; ring buffer 100.000; `127.0.0.1/32`
@@ -826,12 +826,12 @@ UDP, yang benar untuk produksi).
   jaringan pelanggan — hanya jaringan manajemen.
 - File CDB dan `root.key` punya mode yang sudah ditentukan (lihat
   "Instalasi" langkah 8–9) — jangan ubah sembarangan.
-- Key relay (`/etc/cegatan/relay_ssh_key`) dan pubkey vsaas adalah
+- Key relay (`/etc/cegatan/relay_ssh_key`) dan pubkey relay host adalah
   kredensial SSH: perlakukan seperti password bila dibagikan.
-  Key relay vsaas → appliance adalah key **khusus**
-  (`/root/.ssh/cegatan-relay-appliance`) yang didaftarkan dengan
+  Key relay host → appliance adalah key **khusus**
+  (`~/.ssh/cegatan-relay-appliance`) yang didaftarkan dengan
   `command=` paksa ke gate relay — key itu bukan shell root ke
-  appliance. Key appliance → vsaas juga dibatasi `command=` paksa
+  appliance. Key appliance → relay host juga dibatasi `command=` paksa
   (hanya `--force` sync). **Kedua key harus didaftarkan dengan
   `command=` seperti di "Prasyarat SSH" — mendaftarkan pubkey tanpa
   `command=` memberi shell root penuh ke mesin lawan.**

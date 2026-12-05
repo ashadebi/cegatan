@@ -2,10 +2,10 @@
 
 Dokumen ini menjelaskan cara mengubah hasil AXFR zone
 `trustpositifkominfo` (disebut juga file `trustpositifkominfo.db` /
-`kominfo-axfr-*.zone`) menjadi file CDB (`bl_isp.cdb`) yang dibaca
+`kominfo-axfr-*.zone`) menjadi file CDB (`trustpositif.cdb`) yang dibaca
 dnsdist sebagai blacklist. Ini adalah **jalur manual** (satu kali jalan,
 di mesin yang punya akses ke slave). Jalur otomatis yang dipakai
-appliance sehari-hari adalah relay vsaas + `merge-blacklist.sh`
+appliance sehari-hari adalah relay host + `merge-blacklist.sh`
 (lihat `README.md` bagian relay) — tapi logika parse-nya **sama persis**
 dengan yang dijelaskan di sini.
 
@@ -22,7 +22,7 @@ dengan yang dijelaskan di sini.
 | Item | Nilai |
 |---|---|
 | Zone | `trustpositifkominfo` (RPZ, BIND 9.8.4-rpz2) |
-| Slave | `10.1.1.34` (hostname `hosting`, Debian 7 Wheezy, root) |
+| Slave | `10.1.1.34` (hostname `<HOSTNAME-SLAVE>`, Debian 7 Wheezy, root) |
 | Master hidup | `182.23.79.202`, `139.255.196.202` (master `27.54.116.66` MATI) |
 | Target CNAME | tunggal: `lamanlabuh.aduankonten.id` |
 | Snapshot 4 Des 2026 | serial SOA **26120400**, **20.683.149 record** AXFR, file zone ~1,7 GB |
@@ -33,8 +33,8 @@ transfer ke sembarang host — `dig AXFR` langsung dari appliance/VM
 
 - DI slave: `dig AXFR @127.0.0.1` (BIND hanya melayani transfer ke
   localhost), atau
-- Via vsaas: vsaas sudah punya key SSH ke slave (`/root/.ssh/id_rsa`),
-  jadi AXFR dijalankan DI slave lewat SSH, lalu hasilnya ditarik ke vsaas.
+- Via relay host: relay host sudah punya key SSH ke slave (`~/.ssh/id_rsa`),
+  jadi AXFR dijalankan DI slave lewat SSH, lalu hasilnya ditarik ke relay host.
 
 Perintah AXFR (dijalankan di slave, atau via `ssh root@10.1.1.34`):
 
@@ -46,14 +46,14 @@ dig +tcp +short SOA trustpositifkominfo @127.0.0.1
 dig +tcp AXFR trustpositifkominfo @127.0.0.1 > kominfo-axfr-20261204.zone
 ```
 
-Di vsaas, hasil AXFR disimpan di `/root/kominfo/`:
+Di relay host, hasil AXFR disimpan di `~/kominfo/`:
 
 ```
-/root/kominfo/
+~/kominfo/
   kominfo-axfr-20261204.zone   # 1,7 GB, hasil AXFR
   kominfo-domains.txt          # daftar domain bersih (hasil parse)
   kominfo-cdb-input.txt        # format +len,0:domain-> (input cdb -c)
-  bl_isp.cdb.new               # CDB baru (siap deploy)
+  trustpositif.cdb.new               # CDB baru (siap deploy)
   domains_isp                  # file domains_isp Komdigi (lihat DOMAINS-ISP.md)
   domains_isp-ips.txt          # 828 IPv4 dari domains_isp
 ```
@@ -63,7 +63,7 @@ Di vsaas, hasil AXFR disimpan di `/root/kominfo/`:
 ## 2. Aturan parse (AXFR → daftar domain)
 
 Aturan ini yang menentukan isi CDB. Diterapkan oleh
-`build-kominfo-cdb.sh` (manual, di vsaas) dan oleh
+`build-kominfo-cdb.sh` (manual, di relay host) dan oleh
 `sync-kominfo-axfr.sh` (relay otomatis) — **identik**.
 
 1. **Ambil hanya record CNAME.** Baris tanpa token `CNAME` dibuang
@@ -142,39 +142,39 @@ printf "\n" >> kominfo-cdb-input.txt
 ### 3.3 Membangun CDB
 
 ```bash
-rm -f bl_isp.cdb.new
-cdb -c bl_isp.cdb.new kominfo-cdb-input.txt
+rm -f trustpositif.cdb.new
+cdb -c trustpositif.cdb.new kominfo-cdb-input.txt
 ```
 
 ### 3.4 Perintah `cdb` yang berguna
 
 ```bash
-cdb -s bl_isp.cdb.new            # statistik (jumlah record, ukuran)
-cdb -l bl_isp.cdb.new            # daftar semua key (hati-hati: ~10 juta baris)
-cdb -l bl_isp.cdb.new | wc -l    # hitung key
+cdb -s trustpositif.cdb.new            # statistik (jumlah record, ukuran)
+cdb -l trustpositif.cdb.new            # daftar semua key (hati-hati: ~10 juta baris)
+cdb -l trustpositif.cdb.new | wc -l    # hitung key
 
-cdb -q bl_isp.cdb.new pornhub.com   # exit 0 = ketemu (terblokir)
-cdb -q bl_isp.cdb.new google.com    # exit 100 = tidak ketemu (lolos)
+cdb -q trustpositif.cdb.new pornhub.com   # exit 0 = ketemu (terblokir)
+cdb -q trustpositif.cdb.new google.com    # exit 100 = tidak ketemu (lolos)
 ```
 
 ---
 
-## 4. Script lengkap (jalur manual, di vsaas)
+## 4. Script lengkap (jalur manual, di relay host)
 
-File: `build-kominfo-cdb.sh` (dijalankan DI vsaas, di `/root/kominfo`).
-Salin script ini ke vsaas bila belum ada, lalu jalankan sebagai root.
+File: `build-kominfo-cdb.sh` (dijalankan DI relay host, di `~/kominfo`).
+Salin script ini ke relay host bila belum ada, lalu jalankan sebagai root.
 
 ```bash
 #!/bin/bash
-# Parse AXFR RPZ Kominfo -> file CDB format DNSBaru (bl_isp.cdb).
-# Dijalankan DI vsaas, di /root/kominfo.
+# Parse AXFR RPZ Kominfo -> file CDB format DNSBaru (trustpositif.cdb).
+# Dijalankan DI relay host, di ~/kominfo.
 # Input : kominfo-axfr-20261204.zone (AXFR segar dari slave 10.1.1.34)
-# Output: bl_isp.cdb.new (siap gantikan bl_isp.cdb di VM, SETELAH backup)
+# Output: trustpositif.cdb.new (siap gantikan trustpositif.cdb di VM, SETELAH backup)
 #         kominfo-domains.txt (daftar domain, audit)
 #         kominfo-cdb-input.txt (format +len,0:domain-> untuk `cdb -c`)
 set -e
 export LC_ALL=C
-D=/root/kominfo
+D=~/kominfo
 cd "$D"
 AXFR=kominfo-axfr-20261204.zone
 
@@ -199,21 +199,21 @@ awk '{ printf "+%d,0:%s->\n", length($0), $0 }' kominfo-domains.txt > kominfo-cd
 printf "\n" >> kominfo-cdb-input.txt
 
 # 3. Bangun CDB baru
-rm -f bl_isp.cdb.new
-cdb -c bl_isp.cdb.new kominfo-cdb-input.txt
+rm -f trustpositif.cdb.new
+cdb -c trustpositif.cdb.new kominfo-cdb-input.txt
 
 # 4. Verifikasi
 echo "== HASIL =="
 echo -n "domain unik : "; wc -l < kominfo-domains.txt
-ls -lh bl_isp.cdb.new
-cdb -s bl_isp.cdb.new
-echo -n "keys di CDB baru (cdb -l) : "; cdb -l bl_isp.cdb.new | wc -l
+ls -lh trustpositif.cdb.new
+cdb -s trustpositif.cdb.new
+echo -n "keys di CDB baru (cdb -l) : "; cdb -l trustpositif.cdb.new | wc -l
 echo "== UJI LOOKUP (harus ketemu: pornhub.com, sbobet.com) =="
-cdb -q bl_isp.cdb.new pornhub.com; echo "pornhub exit:$?"
-cdb -q bl_isp.cdb.new sbobet.com; echo "sbobet exit:$?"
+cdb -q trustpositif.cdb.new pornhub.com; echo "pornhub exit:$?"
+cdb -q trustpositif.cdb.new sbobet.com; echo "sbobet exit:$?"
 echo "== UJI LOOKUP (harus TIDAK ketemu: google.com, detik.com) =="
-cdb -q bl_isp.cdb.new google.com; echo "google exit:$?"
-cdb -q bl_isp.cdb.new detik.com; echo "detik exit:$?"
+cdb -q trustpositif.cdb.new google.com; echo "google exit:$?"
+cdb -q trustpositif.cdb.new detik.com; echo "detik exit:$?"
 ```
 
 Jalankan:
@@ -227,7 +227,7 @@ Hasil yang diharapkan (angka dapat berubah mengikuti serial zone):
 
 ```
 domain unik : 10354618
-bl_isp.cdb.new  (sekitar 449 MB)
+trustpositif.cdb.new  (sekitar 449 MB)
 pornhub exit:0
 sbobet exit:0
 google exit:100
@@ -242,14 +242,14 @@ detik exit:100
 
 ```bash
 # Di VM/appliance (root):
-cp -a /var/lib/dnsdist/bl_isp.cdb /var/lib/dnsdist/bl_isp.cdb.bak-YYYYMMDD
+cp -a /var/lib/dnsdist/trustpositif.cdb /var/lib/dnsdist/trustpositif.cdb.bak-YYYYMMDD
 ```
 
 ### 5.2 Salin + mode file — KRITIS
 
 ```bash
-# Salin CDB baru dari vsaas ke VM, lalu:
-chmod 644 /var/lib/dnsdist/bl_isp.cdb
+# Salin CDB baru dari relay host ke VM, lalu:
+chmod 644 /var/lib/dnsdist/trustpositif.cdb
 ```
 
 **Mode HARUS 644.** Mode 640 membuat user `_dnsdist` tidak bisa
@@ -260,14 +260,14 @@ tampak "tidak jalan" padahal file-nya ada). Direktori
 Verifikasi sebagai user `_dnsdist`:
 
 ```bash
-runuser -u _dnsdist -- cdb -q /var/lib/dnsdist/bl_isp.cdb pornhub.com
+runuser -u _dnsdist -- cdb -q /var/lib/dnsdist/trustpositif.cdb pornhub.com
 echo "exit:$?"   # harus 0
 ```
 
 ### 5.3 Reload dnsdist
 
 Tidak perlu restart. dnsdist membaca CDB via
-`newCDBKVStore("/var/lib/dnsdist/bl_isp.cdb", 300)` — memeriksa
+`newCDBKVStore("/var/lib/dnsdist/trustpositif.cdb", 300)` — memeriksa
 perubahan tiap **300 detik** dan memuat ulang otomatis.
 
 Verifikasi lewat DNS:
@@ -285,15 +285,15 @@ Di appliance, langkah manual di atas **tidak** dilakukan langsung.
 Alurnya:
 
 ```
-slave Kominfo → relay vsaas (AXFR, serial-triggered, tiap 30 mnt)
+slave Kominfo → relay host (AXFR, serial-triggered, tiap 30 mnt)
   → parse (aturan yang sama, §2)
   → kominfo-domains.txt didorong ke appliance (scp -O + gate)
   → merge-blacklist.sh DI appliance menggabung daftar Kominfo +
-    daftar custom → SATU bl_isp.cdb (atomic swap, mode 644)
+    daftar custom → SATU trustpositif.cdb (atomic swap, mode 644)
   → dnsdist reload otomatis tiap 300 detik
 ```
 
-`merge-blacklist.sh` adalah **satu-satunya penulis** `bl_isp.cdb` di
+`merge-blacklist.sh` adalah **satu-satunya penulis** `trustpositif.cdb` di
 appliance. Jangan menulis CDB langsung ke `/var/lib/dnsdist/` dari
 proses lain — merge akan menimpa dan manifest (`merge-manifest.json`)
 jadi tidak konsisten.
@@ -305,7 +305,7 @@ jadi tidak konsisten.
 Dari `configs/dnsdist.conf`:
 
 ```lua
-local bl_main = newCDBKVStore("/var/lib/dnsdist/bl_isp.cdb", 300)
+local bl_main = newCDBKVStore("/var/lib/dnsdist/trustpositif.cdb", 300)
 ```
 
 - Lookup memakai pencocokan **suffix**: `pornhub.com` di CDB berarti
@@ -327,7 +327,7 @@ local bl_main = newCDBKVStore("/var/lib/dnsdist/bl_isp.cdb", 300)
 |---|---|
 | `cdb -c` gagal: `bad format` | File input tidak diakhiri baris kosong. Tambah `printf "\n" >> kominfo-cdb-input.txt` lalu ulangi `cdb -c`. |
 | `cdb -q` ketemu sebagai root tapi tidak sebagai `_dnsdist` | Mode CDB bukan 644, atau `/var/lib/dnsdist` bukan 755. Perbaiki mode (lihat §5.2). |
-| Domain terblokir tidak berubah setelah deploy CDB baru | dnsdist reload tiap 300 detik — tunggu hingga 5 menit. Bila tetap: periksa `merge-manifest.json` (waktu merge terakhir) dan pastikan file yang diganti benar `/var/lib/dnsdist/bl_isp.cdb`. |
+| Domain terblokir tidak berubah setelah deploy CDB baru | dnsdist reload tiap 300 detik — tunggu hingga 5 menit. Bila tetap: periksa `merge-manifest.json` (waktu merge terakhir) dan pastikan file yang diganti benar `/var/lib/dnsdist/trustpositif.cdb`. |
 | Jumlah domain hasil parse jauh lebih kecil dari 10 juta | Periksa serial zone (apakah AXFR-nya lengkap?) dan apakah aturan parse berubah. Bandingkan dengan `wc -l kominfo-domains.txt` run sebelumnya; penurunan >20% ditahan oleh pagar sync relay. |
-| AXFR ditolak dari appliance/VM | Normal — appliance tidak ada di allow-transfer. Pakai relay vsaas (lihat `README.md` bagian relay) atau jalankan AXFR di slave. |
-| `dig AXFR` dari vsaas langsung gagal | AXFR harus dijalankan DI slave (`@127.0.0.1`) — vsaas hanya SSH ke slave lalu menjalankan dig di sana. |
+| AXFR ditolak dari appliance/VM | Normal — appliance tidak ada di allow-transfer. Pakai relay host (lihat `README.md` bagian relay) atau jalankan AXFR di slave. |
+| `dig AXFR` dari relay host langsung gagal | AXFR harus dijalankan DI slave (`@127.0.0.1`) — relay host hanya SSH ke slave lalu menjalankan dig di sana. |

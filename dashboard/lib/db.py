@@ -27,7 +27,7 @@ DEFAULTS = {
         "rtbh_domains_isp": "/etc/bird/rtbh-sources/domains-isp.conf",
         "rtbh_merged": "/etc/bird/kominfo_blackhole.conf",
         "custom_sources": "/etc/cegatan/custom-sources.json",
-        "cdb_main": "/var/lib/dnsdist/bl_isp.cdb",
+        "cdb_main": "/var/lib/dnsdist/trustpositif.cdb",
         "custom_domains": "/var/lib/cegatan/lists/custom-domains.txt",
         "sync_runs_dir": "/var/lib/cegatan/sync-runs",
         "backup_dir": "/var/lib/cegatan/backups",
@@ -35,14 +35,14 @@ DEFAULTS = {
         "sync_status": "/var/lib/cegatan/sync-status.json",
     },
     "relay": {
-        # Relay sync slave Kominfo di vsaas (SSH dari appliance ke vsaas).
-        # vsaas_host + relay_ssh_key WAJIB diisi di /etc/cegatan/cegatan.conf
+        # Relay sync slave Kominfo di host relay (SSH dari appliance ke host relay).
+        # relay_host + relay_ssh_key WAJIB diisi di /etc/cegatan/cegatan.conf
         # agar POST /blacklist/sync-now aktif; bila kosong -> 503.
         # relay_script diambil dari config apa adanya; bila file itu tidak
-        # ada di vsaas, itu urusan operator (terlihat di relay_log).
-        "vsaas_host": "",
-        "vsaas_port": "9292",
-        "vsaas_user": "root",
+        # ada di host relay, itu urusan operator (terlihat di relay_log).
+        "relay_host": "",
+        "relay_port": "22",
+        "relay_user": "root",
         "relay_ssh_key": "",
         "relay_script": "/opt/cegatan/scripts/relay-sync-kominfo.sh",
         "relay_log": "/var/log/cegatan/relay-manual.log",

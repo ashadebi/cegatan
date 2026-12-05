@@ -11,7 +11,7 @@ Semua respons JSON: `{"ok": true, "data": ...}` atau
 ## Menjalankan (uji lokal / sandbox)
 
 ```bash
-cd ~/workspace/dnsbaru/cegatan-appliance/dashboard
+cd <path-ke-repo>/dashboard
 # 1. Buat config contoh (bila /etc/cegatan/cegatan.conf belum ada):
 #    salin contoh di bawah ke /tmp/cegatan-test/cegatan.conf
 # 2. Inisialisasi DB + buat admin:
@@ -52,9 +52,9 @@ rtbh_kominfo = /etc/bird/rtbh-sources/kominfo.conf
 rtbh_domains_isp = /etc/bird/rtbh-sources/domains-isp.conf
 rtbh_merged = /etc/bird/kominfo_blackhole.conf
 custom_sources = /etc/cegatan/custom-sources.json
-cdb_main = /var/lib/dnsdist/bl_isp.cdb
+cdb_main = /var/lib/dnsdist/trustpositif.cdb
 # SATU file efektif: tidak ada lagi cdb_custom/bl_custom.cdb — entri
-# custom digabung ke bl_isp.cdb oleh merge-blacklist.sh.
+# custom digabung ke trustpositif.cdb oleh merge-blacklist.sh.
 # Opsional (punya default): direktori file daftar per sumber untuk
 # merge + pelacakan asal, dan log rebuild merge manual.
 lists_dir = /var/lib/cegatan/lists
@@ -65,14 +65,14 @@ backup_dir = /var/lib/cegatan/backups
 scripts_dir = /opt/cegatan/scripts
 
 [relay]
-# Relay sync slave Kominfo di vsaas. vsaas_host + relay_ssh_key WAJIB
+# Relay sync slave Kominfo di host relay. relay_host + relay_ssh_key WAJIB
 # diisi agar POST /blacklist/sync-now aktif; bila kosong -> 503.
 # relay_script diambil dari config apa adanya (default di bawah); bila
-# file itu tidak ada di vsaas, itu urusan operator (terlihat di relay_log).
+# file itu tidak ada di host relay, itu urusan operator (terlihat di relay_log).
 # JANGAN isi kredensial nyata di repo — hanya di /etc/cegatan/cegatan.conf.
-vsaas_host =
-vsaas_port = 9292
-vsaas_user = root
+relay_host =
+relay_port = 22
+relay_user = root
 relay_ssh_key = /etc/cegatan/relay_key
 relay_script = /opt/cegatan/scripts/relay-sync-kominfo.sh
 relay_log = /var/log/cegatan/relay-manual.log
@@ -166,7 +166,7 @@ server.
 | GET | `/api/v1/summary` | login | Status layanan, QPS, rasio blokir, sync terakhir, sesi BGP; sekaligus menyimpan agregat menit ini |
 | GET | `/api/v1/live` | login | QPS, blocked/allowed, cache hit ratio, latensi, riwayat 60 menit. `top_blocked_domains`/`top_clients` kosong bila log per query belum diaktifkan (dijelaskan di `top_domains_note`) |
 | GET | `/api/v1/stats/dns?minutes=60` | login | Lalu lintas, penegakan, rekursi, kode respons, kinerja + riwayat agregat |
-| GET | `/api/v1/blacklist?q=<domain>` | login | Status SATU file efektif `bl_isp.cdb` (merge Kominfo + custom) + daftar custom (`lists/custom-domains.txt`): ada/tidak, ukuran, mtime, jumlah record; bila `q` diisi: lookup suffix-aware `cdb -q` + cek daftar custom + status whitelist + asal domain (`sources`); plus riwayat sync + field `sync_status` (status sync slave Kominfo dari `sync-status.json`, lihat "Blacklist — status sync slave Kominfo" di bawah) + field `merge` (manifest merge) + field `sources_info` (info file per sumber) |
+| GET | `/api/v1/blacklist?q=<domain>` | login | Status SATU file efektif `trustpositif.cdb` (merge Kominfo + custom) + daftar custom (`lists/custom-domains.txt`): ada/tidak, ukuran, mtime, jumlah record; bila `q` diisi: lookup suffix-aware `cdb -q` + cek daftar custom + status whitelist + asal domain (`sources`); plus riwayat sync + field `sync_status` (status sync slave Kominfo dari `sync-status.json`, lihat "Blacklist — status sync slave Kominfo" di bawah) + field `merge` (manifest merge) + field `sources_info` (info file per sumber) |
 | GET | `/api/v1/metrics-status` | login | Status exporter (`exporters`: dnsdist/unbound/bird/dashboard, masing-masing `name`/`url`/`status` "up"/"down") + status komponen + contoh scrape config Prometheus |
 | POST | `/api/v1/metrics-status` | login | Body `{"action":"test","exporter":"dnsdist\|unbound\|bird\|dashboard"}` → uji exporter dari sisi server, jawab `{"ok","exporter","detail"}` |
 | GET/POST | `/api/v1/dns-test` | login | Body/query `{"domain"}` → `dig @127.0.0.1 <domain>` (timeout 5 dtk) + cek `cdb -q` + deteksi jawaban sinkhole `lamanlabuh.aduankonten.id` |
@@ -194,7 +194,7 @@ tetap konsisten dan kegagalan dilaporkan apa adanya.
 | GET | `/api/v1/blacklist` | login | … + field `sync_status` (di bawah) |
 | POST | `/api/v1/blacklist/sync-now` | operator | — (tanpa body) |
 
-**`sync_status`** — isi `sync-status.json` yang ditulis relay vsaas ke
+**`sync_status`** — isi `sync-status.json` yang ditulis host relay ke
 appliance (`[paths] sync_status`, default
 `/var/lib/cegatan/sync-status.json`), ditambah `available: true`:
 
@@ -215,23 +215,23 @@ appliance (`[paths] sync_status`, default
 ```
 
 **POST `/api/v1/blacklist/sync-now`** — sync manual: backend menjalankan
-SSH dari appliance ke vsaas (`[relay]`: `vsaas_host`, `vsaas_port` default
-9292, `vsaas_user` default `root`, `relay_ssh_key`, `relay_script` default
+SSH dari appliance ke host relay (`[relay]`: `relay_host`, `relay_port` default
+22, `relay_user` default `root`, `relay_ssh_key`, `relay_script` default
 `/opt/cegatan/scripts/relay-sync-kominfo.sh`) untuk menjalankan script
 relay dengan `--force`, di latar belakang (`setsid`, log ke `[relay]
 relay_log`, default `/var/log/cegatan/relay-manual.log`). Respons HTTP
 **tidak menunggu sync selesai** (sync penuh butuh menit) — progres
 dipantau lewat `sync_status` di atas dan log relay. SSH memakai
 `BatchMode=yes` + `ConnectTimeout=15` (timeout untuk *memulai* koneksi,
-bukan untuk selesai) + `StrictHostKeyChecking=accept-new`.
+bukan untuk selesai) + `StrictHostKeyChecking=yes`.
 
-- Bila `[relay] vsaas_host` kosong, atau `relay_ssh_key` kosong / file
+- Bila `[relay] relay_host` kosong, atau `relay_ssh_key` kosong / file
   tidak ditemukan → **503** dengan pesan jelas ("relay SSH belum
-  dikonfigurasi — … lihat README bagian relay vsaas"). Bila `ssh` gagal
+  dikonfigurasi — … lihat README bagian relay host"). Bila `ssh` gagal
   dijalankan → 503 juga. Path `relay_script` diambil dari config apa
-  adanya; bila file itu tidak ada di vsaas, itu urusan operator (error
+  adanya; bila file itu tidak ada di host relay, itu urusan operator (error
   terlihat di `relay_log`).
-- Sukses → **202** `{"started": true, "message": "…", "vsaas_host": "…",
+- Sukses → **202** `{"started": true, "message": "…", "relay_host": "…",
   "script": "…", "log": "…"}`. Aksi dicatat di audit log
   (`blacklist.sync-now`).
 
@@ -240,7 +240,7 @@ bukan untuk selesai) + `StrictHostKeyChecking=accept-new`.
 ```bash
 # 1. Tanpa config [relay] -> harus 503 yang jelas, bukan crash:
 curl -s -b cookies.txt -X POST http://127.0.0.1:18080/api/v1/blacklist/sync-now
-# {"ok": false, "error": "relay SSH belum dikonfigurasi — isi [relay] vsaas_host di cegatan.conf (lihat README bagian relay vsaas)"}
+# {"ok": false, "error": "relay SSH belum dikonfigurasi — isi [relay] relay_host di cegatan.conf (lihat README bagian relay host)"}
 
 # 2. Dengan sync-status.json contoh (tanpa relay):
 mkdir -p /tmp/cegatan-test
@@ -272,17 +272,17 @@ curl -s -b cookies.txt http://127.0.0.1:18080/api/v1/blacklist | python3 -m json
 Perubahan sumber menulis ulang `/etc/cegatan/custom-sources.json` dan
 dicatat di audit log.
 
-### Blacklist — merge gabungan (SATU file efektif bl_isp.cdb)
+### Blacklist — merge gabungan (SATU file efektif trustpositif.cdb)
 
 Blacklist dnsdist punya 2 metode yang saling melengkapi dan mengarah ke
-**SATU file efektif `bl_isp.cdb`** (tidak ada lagi `bl_custom.cdb`
+**SATU file efektif `trustpositif.cdb`** (tidak ada lagi `bl_custom.cdb`
 terpisah): (1) otomatis — relay tarik AXFR slave Kominfo, parse, bangun
 CDB (serial-triggered); (2) manual — operator isi URL blacklist di
 dashboard, dashboard unduh lalu parse dengan aturan yang sama. Keduanya
 ditulis sebagai file daftar per sumber di `/var/lib/cegatan/lists/`
 (`kominfo-domains.txt`, `custom/<slug>.txt`, gabungan custom aktif
 `custom-domains.txt`) lalu digabung oleh `scripts/merge-blacklist.sh`
-— SATU-SATUNYA penulis `bl_isp.cdb` — menjadi CDB efektif. IP/CIDR dari
+— SATU-SATUNYA penulis `trustpositif.cdb` — menjadi CDB efektif. IP/CIDR dari
 sumber custom TIDAK masuk CDB (inert), disimpan di
 `/var/lib/cegatan/custom-ips.txt`. Asal tiap entri dilacak lewat file
 daftar per sumber + manifest, supaya bisa diaudit dan satu sumber bisa
@@ -299,7 +299,7 @@ dimatikan tanpa mengganggu yang lain.
    "entries": 12, "file": "custom/manual.txt"}],
  "total_unique": 10341585, "overlap_kominfo_custom": 500,
  "cdb_sha256": "…", "cdb_bytes": 469941447,
- "cdb_path": "/var/lib/dnsdist/bl_isp.cdb"}
+ "cdb_path": "/var/lib/dnsdist/trustpositif.cdb"}
 ```
 
 Bila file belum ada (merge belum pernah jalan):

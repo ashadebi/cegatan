@@ -23,9 +23,9 @@
 # (L18) CEGATAN_RTBH_FEED_URL DIHAPUS 2026-12-04: feed RTBH Kominfo tidak
 # pernah diunduh (config mati) -- lihat configs/cegatan.conf.example.
 #
-# JALUR SYNC KOMINFO: jalur UTAMA adalah relay di vsaas
+# JALUR SYNC KOMINFO: jalur UTAMA adalah relay host
 # (install-relay.sh) -- lihat README bagian "Sinkronisasi otomatis slave
-# Kominfo (relay vsaas)". Timer sync-kominfo lokal di appliance BAWAN
+# Kominfo (relay host)". Timer sync-kominfo lokal di appliance BAWAN
 # NONAKTIF; hanya aktifkan bila appliance bisa SSH LANGSUNG ke slave.
 # JANGAN aktifkan relay dan sync lokal bersamaan (keduanya menulis
 # daftar Kominfo yang sama tanpa lock lintas mesin).
@@ -258,7 +258,7 @@ SLAVE_HOST="$(tanya CEGATAN_SLAVE_HOST "Host slave Kominfo (IP/hostname; untuk s
 SLAVE_USER="$(tanya CEGATAN_SLAVE_USER "User SSH slave Kominfo" "root")"
 DOMAINS_ISP_URL="$(tanya CEGATAN_DOMAINS_ISP_URL "URL file domains_isp Komdigi" "$DOMAINS_ISP_DEFAULT")"
 ADMIN_USER="$(tanya CEGATAN_ADMIN_USER "Username admin dashboard" "admin")"
-SYNC_LOKAL="$(tanya CEGATAN_SYNC_LOKAL "Aktifkan sync-kominfo LANGSUNG dari appliance ke slave? (ya/tidak; default tidak -- pakai relay vsaas)" "tidak")"
+SYNC_LOKAL="$(tanya CEGATAN_SYNC_LOKAL "Aktifkan sync-kominfo LANGSUNG dari appliance ke slave? (ya/tidak; default tidak -- pakai relay host)" "tidak")"
 case "$SYNC_LOKAL" in
     ya|Ya|YA|y|Y|yes|YES) SYNC_LOKAL="ya" ;;
     *) SYNC_LOKAL="tidak" ;;
@@ -448,7 +448,7 @@ for s in sync-kominfo-axfr.sh sync-domains-isp.sh rtbh-merge.sh \
         chmod 755 "/opt/cegatan/scripts/$s"
     else
         warn "scripts/$s TIDAK ADA di repo -- tidak ter-deploy"
-        [ "$s" = "merge-blacklist.sh" ] && warn "merge-blacklist.sh belum ada: blacklist gabungan (SATU bl_isp.cdb) TIDAK akan jalan sampai script ini ditambahkan + install.sh dijalankan ulang"
+        [ "$s" = "merge-blacklist.sh" ] && warn "merge-blacklist.sh belum ada: blacklist gabungan (SATU trustpositif.cdb) TIDAK akan jalan sampai script ini ditambahkan + install.sh dijalankan ulang"
     fi
 done
 cp "$SCRIPT_DIR/scripts/lib/common.sh" /opt/cegatan/scripts/lib/common.sh 2>/dev/null \
@@ -611,13 +611,13 @@ chown root:cegatan "$CEGATAN_CONF"; chmod 640 "$CEGATAN_CONF"
 ok "api_key dnsdist ditulis ke $CEGATAN_CONF"
 # CDB placeholder kosong agar dnsdist bisa start sebelum sync pertama.
 # File HARUS mode 644 (pernah gagal total saat 640: _dnsdist tak bisa baca).
-if [ ! -f /var/lib/dnsdist/bl_isp.cdb ]; then
+if [ ! -f /var/lib/dnsdist/trustpositif.cdb ]; then
     command -v cdb >/dev/null 2>&1 || die "binary cdb tidak ada (paket tinycdb)"
     # cdb -c butuh input diakhiri baris kosong; stdin benar-benar kosong
     # ditolak ("bad format"). Satu baris kosong = CDB kosong yang valid.
-    printf '\n' | cdb -c /var/lib/dnsdist/bl_isp.cdb \
+    printf '\n' | cdb -c /var/lib/dnsdist/trustpositif.cdb \
         || die "gagal membuat CDB placeholder kosong"
-    chmod 644 /var/lib/dnsdist/bl_isp.cdb
+    chmod 644 /var/lib/dnsdist/trustpositif.cdb
     ok "CDB placeholder kosong dibuat (mode 644)"
 fi
 
@@ -650,10 +650,10 @@ chown root:unbound /var/lib/unbound/root.key 2>/dev/null \
 chmod 664 /var/lib/unbound/root.key 2>/dev/null \
     || warn "chmod root.key gagal"
 
-# ------------------------------------------- kunci relay appliance -> vsaas
-# Key ini dibuat DI APPLIANCE untuk SSH appliance -> vsaas (tombol
+# ------------------------------------------- kunci relay appliance -> host relay
+# Key ini dibuat DI APPLIANCE untuk SSH appliance -> host relay (tombol
 # "Sync sekarang" manual dashboard -- fitur mendatang). PUBKEY dicetak di
-# akhir instalasi + perintah menambahkannya ke vsaas.
+# akhir instalasi + perintah menambahkannya ke host relay.
 if [ ! -f /etc/cegatan/relay_ssh_key ]; then
     ssh-keygen -t ed25519 -f /etc/cegatan/relay_ssh_key -N "" \
         -C "cegatan-relay@$(hostname)" >/dev/null \
@@ -664,9 +664,9 @@ if [ ! -f /etc/cegatan/relay_ssh_key ]; then
     ok "kunci relay dibuat: /etc/cegatan/relay_ssh_key (path tercatat di [relay] relay_ssh_key)"
 fi
 
-# ------------------------------------------- gate paksa relay vsaas -> appliance
-# (H8b) Script gate untuk authorized_keys DI APPLIANCE (bukan vsaas):
-# pubkey relay vsaas didaftarkan dengan
+# ------------------------------------------- gate paksa relay host -> appliance
+# (H8b) Script gate untuk authorized_keys DI APPLIANCE (bukan host relay):
+# pubkey relay host didaftarkan dengan
 #   command="/opt/cegatan/bin/cegatan-relay-gate",...,restrict
 # sehingga key itu HANYA bisa menjalankan perintah yang dipakai
 # sync-kominfo-axfr.sh (scp daftar, scp status, mkdir, merge).
@@ -675,10 +675,10 @@ fi
 # membawa SSH_ORIGINAL_COMMAND sehingga gate menolaknya -- relay
 # harus memakai "scp -O" (lihat install-relay.sh + README).
 # Jalur di gate HARUS sama dengan [relay] appliance_domains_file di
-# cegatan.conf (vsaas + appliance); bila diubah, perbarui gate ini juga.
+# cegatan.conf (host relay + appliance); bila diubah, perbarui gate ini juga.
 cat > /opt/cegatan/bin/cegatan-relay-gate <<'GATEEOF'
 #!/bin/sh
-# cegatan-relay-gate -- forced command untuk key relay vsaas -> appliance (H8).
+# cegatan-relay-gate -- forced command untuk key relay host -> appliance (H8).
 # Dipanggil sshd sebagai command= paksa. Hanya 5 perintah yang diizinkan
 # (dipakai sync-kominfo-axfr.sh); sisanya DITOLAK. Perintah merge
 # divalidasi bentuknya lalu langkahnya dijalankan ulang TANPA eval --
@@ -868,7 +868,7 @@ ok "user admin '$ADMIN_USER' siap"
 # (M10) Firewall host di dalam VM appliance (default-aktif; skip via
 # env CEGATAN_FIREWALL=tidak). Aturan (chain input, default DROP):
 #   * established/related + loopback + ICMP lolos.
-#   * SSH 22/tcp terbuka -- akses vsaas/VM tidak disentuh.
+#   * SSH 22/tcp terbuka -- akses host relay/VM tidak disentuh.
 #   * DNS 53 (UDP+TCP) hanya dari set dns_clients -- diisi dari
 #     /etc/dnsdist/acl.conf saat ini (127.0.0.1/32 + jaringan
 #     manajemen + subnet lain yang sudah ada di ACL). Bila operator
@@ -957,10 +957,10 @@ done
 if [ "$SYNC_LOKAL" = "ya" ]; then
     systemctl enable --now cegatan-sync-kominfo.timer \
         || die "gagal enable/start cegatan-sync-kominfo.timer"
-    warn "sync-kominfo lokal AKTIF -- pastikan relay vsaas TIDAK dipasang (jangan keduanya)"
+    warn "sync-kominfo lokal AKTIF -- pastikan relay host TIDAK dipasang (jangan keduanya)"
 else
     systemctl disable --now cegatan-sync-kominfo.timer 2>/dev/null || true
-    msg "timer sync-kominfo lokal NONAKTIF (jalur relay vsaas)"
+    msg "timer sync-kominfo lokal NONAKTIF (jalur relay host)"
 fi
 for svc in unbound bird dnsdist cegatan-dashboard; do
     systemctl is-active --quiet "$svc" \
@@ -1035,55 +1035,55 @@ cat <<EOF
   CATATAN: CDB blacklist masih KOSONG sampai sync pertama jalan.
   Jalankan sekali manual (atau tunggu timer):
     systemctl start cegatan-sync-domains-isp
-    # lalu, setelah relay vsaas terpasang: daftar Kominfo datang otomatis.
+    # lalu, setelah relay host terpasang: daftar Kominfo datang otomatis.
 
 ----------------------------------------------------------------------
-  LANGKAH BERIKUTNYA (1): PASANG RELAY VSAAS (jalur sync Kominfo utama)
+  LANGKAH BERIKUTNYA (1): PASANG RELAY HOST (jalur sync Kominfo utama)
 ----------------------------------------------------------------------
   Appliance/VM TIDAK ada di allow-transfer zone slave Kominfo, jadi AXFR
   langsung dari appliance DITOLAK slave. Sync Kominfo harus lewat relay
-  di vsaas (vsaas sudah punya key SSH ke slave). Di VSAAS, sebagai root:
+  di host relay (host relay sudah punya key SSH ke slave). Di host relay, sebagai root:
     ./install-relay.sh
   (install-relay.sh menanyakan appliance_host dkk; lihat README bagian
-  "Sinkronisasi otomatis slave Kominfo (relay vsaas)".)
+  "Sinkronisasi otomatis slave Kominfo (relay host)".)
 
 ----------------------------------------------------------------------
   LANGKAH BERIKUTNYA (2): PRASYARAT SSH TIGA ARAH
 ----------------------------------------------------------------------
-  (a) vsaas -> slave Kominfo (sudah ada key /root/.ssh/id_rsa di vsaas):
-      Verifikasi dari vsaas:
+  (a) host relay -> slave Kominfo (sudah ada key ~/.ssh/id_rsa di host relay):
+      Verifikasi dari host relay:
         ssh root@${SLAVE_HOST}
         # atau, bila ada alias host: ssh kominfo-slave
-      Bila belum ada akses: pasang pubkey vsaas ke slave
-      (/root/.ssh/authorized_keys di slave, user ${SLAVE_USER}).
+      Bila belum ada akses: pasang pubkey host relay ke slave
+      (~/.ssh/authorized_keys di slave, user ${SLAVE_USER}).
 
-  (b) vsaas -> VM appliance (untuk dorong CDB/daftar Kominfo):
-      (H8b) JANGAN pakai key umum /root/.ssh/id_rsa vsaas -- pakai key
-      KHUSUS relay yang dibuat install-relay.sh di vsaas
-      (/root/.ssh/cegatan-relay-appliance, pubkey-nya
-      /root/.ssh/cegatan-relay-appliance.pub). Daftarkan pubkey itu
+  (b) host relay -> VM appliance (untuk dorong CDB/daftar Kominfo):
+      (H8b) JANGAN pakai key umum ~/.ssh/id_rsa milik host relay -- pakai key
+      KHUSUS relay yang dibuat install-relay.sh di host relay
+      (~/.ssh/cegatan-relay-appliance, pubkey-nya
+      ~/.ssh/cegatan-relay-appliance.pub). Daftarkan pubkey itu
       DI VM INI dengan command= paksa ke gate relay (gate terpasang
       installer di /opt/cegatan/bin/cegatan-relay-gate) -- key itu lalu
       HANYA bisa scp daftar/status + mkdir + merge, BUKAN shell root:
-        echo 'command="/opt/cegatan/bin/cegatan-relay-gate",no-port-forwarding,no-agent-forwarding,no-pty,from="<IP-vsaas>",restrict $(cat /root/.ssh/cegatan-relay-appliance.pub)' >> /root/.ssh/authorized_keys
-      Ganti <IP-vsaas> dengan IP vsaas. CATATAN: gate hanya bekerja
+        echo 'command="/opt/cegatan/bin/cegatan-relay-gate",no-port-forwarding,no-agent-forwarding,no-pty,from="<IP-RELAY>",restrict $(cat ~/.ssh/cegatan-relay-appliance.pub)' >> ~/.ssh/authorized_keys
+      Ganti <IP-RELAY> dengan IP host relay. CATATAN: gate hanya bekerja
       dengan scp mode LEGACY -- relay harus memakai "scp -O"
       (scp modern/SFTP tidak membawa SSH_ORIGINAL_COMMAND sehingga
       gate menolaknya; lihat install-relay.sh + README).
 
-  (c) appliance -> vsaas (tombol "Sync sekarang" manual dashboard;
+  (c) appliance -> host relay (tombol "Sync sekarang" manual dashboard;
       key sudah dibuat installer di appliance):
-      Public key appliance (TAMBAHKAN ke /root/.ssh/authorized_keys di vsaas):
+      Public key appliance (TAMBAHKAN ke ~/.ssh/authorized_keys di host relay):
         $(cat /etc/cegatan/relay_ssh_key.pub)
-      (H8a) Perintah di vsaas (sebagai root) -- key ini DIBATASI hanya
+      (H8a) Perintah di host relay (sebagai root) -- key ini DIBATASI hanya
       untuk memicu sync (command= paksa + restrict + from=); key ini
-      BUKAN shell root ke vsaas:
-        echo 'command="/opt/cegatan/scripts/sync-kominfo-axfr.sh --force",no-port-forwarding,no-agent-forwarding,no-pty,from="${MGMT_IP}",restrict $(cat /etc/cegatan/relay_ssh_key.pub)' >> /root/.ssh/authorized_keys
+      BUKAN shell root ke host relay:
+        echo 'command="/opt/cegatan/scripts/sync-kominfo-axfr.sh --force",no-port-forwarding,no-agent-forwarding,no-pty,from="${MGMT_IP}",restrict $(cat /etc/cegatan/relay_ssh_key.pub)' >> ~/.ssh/authorized_keys
       command= di atas HARUS sama persis dengan yang dikirim tombol
       sync dashboard: "<relay_script> --force" (lihat [relay]
       relay_script di cegatan.conf; bila relay_script diset ke nama
       lain, sesuaikan command= ini). Nilai bawaan dashboard adalah
-      relay-sync-kominfo.sh -- pastikan file itu ada di vsaas atau
+      relay-sync-kominfo.sh -- pastikan file itu ada di host relay atau
       set relay_script ke sync-kominfo-axfr.sh.
       Path key tercatat di ${CEGATAN_CONF} bagian [relay] relay_ssh_key.
 

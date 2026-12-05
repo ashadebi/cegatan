@@ -1,32 +1,32 @@
 #!/usr/bin/env bash
-# sync-kominfo-axfr.sh — relay sync zone Kominfo: slave -> vsaas -> appliance.
+# sync-kominfo-axfr.sh — relay sync zone Kominfo: slave -> host relay -> appliance.
 #
-# !!! SCRIPT INI BERJALAN DI VSAAS, BUKAN DI APPLIANCE !!!
+# !!! SCRIPT INI BERJALAN DI HOST RELAY, BUKAN DI APPLIANCE !!!
 # Dijalankan systemd timer tiap 30 menit (unit dibuat subagent infra).
 # Aman non-interaktif: tanpa prompt, log ke stdout/journal + /var/log/cegatan/.
 #
 # KONTEKS: zone trustpositifkominfo hidup di mesin slave Kominfo (10.1.1.34,
 # BIND 9.8.4-rpz2) yang update sendiri via AXFR dari master Kominfo. Appliance
-# TIDAK ada di allow-transfer slave, jadi TIDAK BISA AXFR langsung. vsaas
-# adalah relay (vsaas sudah punya key SSH ke slave).
+# TIDAK ada di allow-transfer slave, jadi TIDAK BISA AXFR langsung. Host relay
+# adalah perantara yang sudah punya key SSH ke slave.
 #
 # ALUR RELAY (polling serial — TIDAK ada push/NOTIFY dari slave; itu opsi
 # masa depan, bukan bagian desain ini):
-#   1. Cek serial SOA zone di slave: query DNS langsung dari vsaas
+#   1. Cek serial SOA zone di slave: query DNS langsung dari host relay
 #      "dig @<slave> trustpositifkominfo SOA +short" (query biasa port 53,
 #      TIDAK butuh allow-transfer). Fallback bila gagal: via SSH ke slave.
 #      Bandingkan dengan serial terakhir di serial_state_file
 #      (/var/lib/cegatan/kominfo-serial). HANYA bila serial berubah (atau
 #      flag --force) lanjut ke langkah 2 — jangan unduh ulang 1,7 GB buta-buta.
 #   2. AXFR lewat SSH: ssh ke slave, jalankan "dig +tcp axfr @127.0.0.1
-#      trustpositifkominfo" DI localhost slave, bawa file zone ke vsaas (scp).
-#   3. Parse AXFR -> daftar domain bersih DI VSAAS (prosedur
+#      trustpositifkominfo" DI localhost slave, bawa file zone ke host relay (scp).
+#   3. Parse AXFR -> daftar domain bersih DI HOST RELAY (prosedur
 #      TERVERIFIKASI, 4 Des 2026): hanya record CNAME; buang owner IP;
 #      buang wildcard; strip suffix ".trustpositifkominfo."; lowercase;
 #      hanya ASCII (buang baris rusak / IDN / escape, catat jumlahnya);
 #      dedup + sort LC_ALL=C; tulis ke kominfo-domains.txt. CDB TIDAK
-#      lagi dibangun di vsaas (model SATU file: merge-blacklist.sh di
-#      appliance adalah SATU-SATUNYA penulis bl_isp.cdb).
+#      lagi dibangun di host relay (model SATU file: merge-blacklist.sh di
+#      appliance adalah SATU-SATUNYA penulis trustpositif.cdb).
 #      Acuan terverifikasi: serial 26120400, 20.683.146 record CNAME semuanya
 #      ke lamanlabuh.aduankonten.id, 10.341.573 domain apex, NOL entri IP.
 #   4. Pagar jumlah (domain) vs sync terakhir -> TAHAN bila turun >20%.
@@ -37,7 +37,7 @@
 #      sync ditandai failed + last_error, CDB lama tetap dipakai
 #      (merge tidak pernah menimpa CDB bila gagal — swap hanya setelah
 #      CDB baru lolos verifikasi).
-#   5. Tulis status JSON ke status_file DI VSAAS dan dorong salinannya ke
+#   5. Tulis status JSON ke status_file DI HOST RELAY dan dorong salinannya ke
 #      appliance di path yang sama (supaya dashboard bisa baca). Format
 #      PERSIS seperti di bawah — nama field dipakai dashboard, jangan diubah.
 #   6. Ketahanan: bila slave tidak terjangkau atau sync gagal — JANGAN hapus /
@@ -58,7 +58,7 @@
 #     slave_ssh_target target ssh lengkap, mis. "kominfo-slave" (alias di
 #                      ~/.ssh/config; PENTING: slave OpenSSH 6.0p1 butuh
 #                      HostKeyAlgorithms +ssh-rsa dkk — blok Host itu sudah
-#                      ada di vsaas, lihat NOTES.md; kosong = user@slave_host)
+#                      ada di host relay, lihat NOTES.md; kosong = user@slave_host)
 #     appliance_host   host/IP appliance (WAJIB diisi installer, tanpa default)
 #     appliance_user   root
 #     appliance_ssh_key path key SSH ke appliance (kosong = key default)
@@ -71,7 +71,7 @@
 #                          (daftar efektif di appliance; staging = + ".new")
 #     serial_state_file /var/lib/cegatan/kominfo-serial
 #     status_file       /var/lib/cegatan/sync-status.json
-#   [kominfo] (parameter parse + merge, jalan di vsaas / dipicu di appliance)
+#   [kominfo] (parameter parse + merge, jalan di host relay / dipicu di appliance)
 #     zone_file      /var/lib/cegatan/kominfo.zone
 #     domains_file   /var/lib/cegatan/lists/kominfo-domains.txt
 #     merge_script   /opt/cegatan/scripts/merge-blacklist.sh
@@ -79,18 +79,18 @@
 #     drop_threshold_pct 20
 #
 # PERUBAHAN DARI VERSI SEBELUMNYA (dicatat untuk subagent lain):
-#   - Script pindah dari appliance ke VSAAS (relay); mode axfr direct/ssh
-#     lama DIHAPUS (direct tidak pernah bisa — vsaas tidak ada di
+#   - Script pindah dari appliance ke HOST RELAY (relay); mode axfr direct/ssh
+#     lama DIHAPUS (direct tidak pernah bisa — host relay tidak ada di
 #     allow-transfer; ssh lama mem-pipe stdout dig, sekarang ssh+scp file).
 #   - Tambah cek serial SOA dulu (langkah 1) + flag --force / --check-only.
 #   - Deploy tidak lagi mv lokal, melainkan scp + ssh ke appliance.
 #   - Tambah status JSON /var/lib/cegatan/sync-status.json (format di bawah)
 #     yang didorong juga ke appliance; tambah serial_state_file.
 #   - Nama laporan run sync-runs/<nama>-<stempel>.json TIDAK berubah.
-#   - MODEL SATU FILE (4 Des 2026): CDB TIDAK lagi dibangun di vsaas dan
+#   - MODEL SATU FILE (4 Des 2026): CDB TIDAK lagi dibangun di host relay dan
 #     TIDAK lagi didorong sebagai CDB. Relay hanya mendorong daftar domain
 #     (kominfo-domains.txt) lalu memicu merge-blacklist.sh DI APPLIANCE;
-#     merge yang membangun SATU bl_isp.cdb efektif (Kominfo + custom).
+#     merge yang membangun SATU trustpositif.cdb efektif (Kominfo + custom).
 #     Field cdb_sha256/cdb_bytes DIHAPUS dari status JSON relay — info CDB
 #     kini dibaca dashboard dari merge-manifest.json, bukan dari status
 #     relay (keputusan ini dicatat di sini supaya tidak dikira hilang).
@@ -163,7 +163,7 @@ except Exception:
     print("")' "$STATUS_FILE" "$field" 2>/dev/null || printf ''
 }
 
-# write_status_json <last_sync_status> — tulis status ke vsaas + dorong ke appliance.
+# write_status_json <last_sync_status> — tulis status ke host relay + dorong ke appliance.
 # Best-effort untuk dorongan ke appliance (jangan matikan proses bila gagal);
 # penulisan lokal wajib berhasil bila dipanggil di luar trap kegagalan.
 write_status_json() {
@@ -212,7 +212,7 @@ on_exit() {
 }
 trap on_exit EXIT
 
-# Relay TIDAK membangun CDB di vsaas (model SATU file): perintah `cdb`
+# Relay TIDAK membangun CDB di host relay (model SATU file): perintah `cdb`
 # tidak dibutuhkan di sini sama sekali; --check-only dan run unchanged
 # harus tetap jalan di mesin tanpa tinycdb.
 need_cmd dig awk sort tr sha256sum ssh scp timeout
@@ -395,13 +395,13 @@ fi
 
 [ "$FORCE" = true ] && log "mode --force: cek serial dilewati, jalankan sync penuh"
 
-# --- 2. AXFR lewat SSH: dig di slave, bawa file zone ke vsaas (scp) ---
+# --- 2. AXFR lewat SSH: dig di slave, bawa file zone ke host relay (scp) ---
 ZONE_NEW="$TMPDIR_WORK/zone.new"
 DOMAINS_NEW="$TMPDIR_WORK/domains.new"
 REJECTED_SAMPLE="$TMPDIR_WORK/rejected.sample"
 
 REMOTE_ZONE="/tmp/kominfo-axfr-${SERIAL_CURRENT}.zone"
-log "AXFR via SSH: dig di slave $SSH_TARGET -> $REMOTE_ZONE, lalu scp ke vsaas"
+log "AXFR via SSH: dig di slave $SSH_TARGET -> $REMOTE_ZONE, lalu scp ke host relay"
 # (M24) Timeout keseluruhan 1800 detik untuk AXFR + SCP + merge remote —
 # tanpa ini transfer 1,7 GB yang menggantung menahan lock flock dan
 # timer berikutnya mati "lock aktif" sampai dibunuh manual. dig AXFR
@@ -494,7 +494,7 @@ fi
 
 # --- Pagar jumlah domain vs sync terakhir ---
 # Baseline: jumlah records sync terakhir (dari status JSON). Tanpa
-# baseline, guard dilewati. (CDB TIDAK lagi dibangun di vsaas, jadi
+# baseline, guard dilewati. (CDB TIDAK lagi dibangun di host relay, jadi
 # tidak ada baseline CDB; pagar CDB-nya ada di merge-blacklist.sh
 # di appliance, terhadap CDB lama yang sedang aktif.)
 N_BARU="$N_TERIMA"
@@ -576,7 +576,7 @@ fi
 
 # --- 4. Dorong daftar domain ke appliance + picu merge DI APPLIANCE ---
 # (Model SATU file: relay TIDAK membangun/mendorong CDB. Merge di
-# appliance yang membangun SATU bl_isp.cdb efektif dari daftar ini +
+# appliance yang membangun SATU trustpositif.cdb efektif dari daftar ini +
 # sumber custom aktif. Bila merge gagal/ditahan, CDB lama tetap dipakai.)
 if [ -z "$APPLIANCE_HOST" ]; then
     fail "[relay] appliance_host kosong — isi di /etc/cegatan/cegatan.conf (installer)"
@@ -586,7 +586,7 @@ if ! timeout 1800 scp "${APPL_SCP_OPTS[@]}" "$DOMAINS_NEW" "$APPLIANCE_TARGET:$A
     log "scp ke appliance gagal: $(head -c 500 "$TMPDIR_WORK/scp-appl.err")"
     fail "dorong daftar gagal: scp ke appliance $APPLIANCE_HOST gagal (CDB aktif di appliance TIDAK disentuh)"
 fi
-# Di appliance: verifikasi sha256 staging == sha256 vsaas, tukar staging
+# Di appliance: verifikasi sha256 staging == sha256 host relay, tukar staging
 # jadi daftar efektif, lalu jalankan merge (yang membangun + memvalidasi
 # + menukar CDB secara atomik). Keluaran merge disimpan untuk laporan.
 # (M15) Perintah remote dibangun dengan printf %q per variabel — nilai

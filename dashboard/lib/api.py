@@ -321,7 +321,7 @@ SYNC_STATUS_FIELDS = ("source", "zone", "serial", "serial_checked_at",
 
 def read_sync_status(config):
     """Baca status sync slave Kominfo dari sync-status.json yang ditulis
-    relay vsaas (default /var/lib/cegatan/sync-status.json).
+    relay host (default /var/lib/cegatan/sync-status.json).
 
     Kembalikan dict dengan available=True + field relay bila file ada dan
     valid; bila file belum ada, available=False + note bahwa relay belum
@@ -363,7 +363,7 @@ def _lists_dir(config):
 
 def read_merge_manifest(config):
     """Baca merge-manifest.json yang ditulis merge-blacklist.sh
-    (SATU file efektif bl_isp.cdb dari sync Kominfo + sumber custom).
+    (SATU file efektif trustpositif.cdb dari sync Kominfo + sumber custom).
 
     Kembalikan dict dengan available=True + field manifest bila file ada
     dan valid; bila file belum ada, available=False + note bahwa merge
@@ -940,8 +940,8 @@ class API:
     # -- Blacklist (baca + cari) ---------------------------------------
     def blacklist_status(self, user, query):
         self._need_login(user)
-        main = self.config.get("paths", "cdb_main", "/var/lib/dnsdist/bl_isp.cdb")
-        # SATU file efektif bl_isp.cdb (Kominfo + custom digabung merge).
+        main = self.config.get("paths", "cdb_main", "/var/lib/dnsdist/trustpositif.cdb")
+        # SATU file efektif trustpositif.cdb (Kominfo + custom digabung merge).
         # TIDAK ada lagi bl_custom.cdb: info "custom" di bawah diambil dari
         # daftar gabungan custom (lists/custom-domains.txt) + manifest merge.
         custom_list = self.config.get(
@@ -954,12 +954,12 @@ class API:
                          source="Kominfo (slave AXFR) + custom — satu file efektif"),
             "custom": dict(_file_info(custom_list),
                            records=_count_lines(custom_list),
-                           source="blacklist custom (gabung di bl_isp.cdb)"),
+                           source="blacklist custom (gabung di trustpositif.cdb)"),
             "sinkhole": SINKHOLE_DOMAIN,
             "sinkhole_ips": ["139.255.196.196", "182.23.79.195"],
             "sync_runs": collectors.sync_runs(self.config, limit=10),
             "sync_status": read_sync_status(self.config),
-            # SATU file efektif bl_isp.cdb: rincian per sumber dari
+            # SATU file efektif trustpositif.cdb: rincian per sumber dari
             # merge-manifest.json (lihat read_merge_manifest).
             "merge": merge,
             # Panel info file sumber (Fitur 2): metadata per sumber.
@@ -994,23 +994,23 @@ class API:
         return 200, data, None
 
     def blacklist_sync_now(self, user, ip):
-        """Sync manual dari slave Kominfo: jalankan script relay di vsaas
+        """Sync manual dari slave Kominfo: jalankan script relay di host relay
         via SSH, di latar belakang. Sync penuh butuh menit, jadi respons
         HTTP (202) tidak menunggu selesai — progres dipantau lewat kartu
         status sync (sync-status.json) dan log relay.
 
-        Config [relay]: vsaas_host, vsaas_port (default 9292), vsaas_user
+        Config [relay]: relay_host, relay_port (default 22), relay_user
         (default root), relay_ssh_key, relay_script (default
         /opt/cegatan/scripts/relay-sync-kominfo.sh), relay_log. Bila
-        vsaas_host / relay_ssh_key tidak ada -> 503 dengan pesan jelas.
+        relay_host / relay_ssh_key tidak ada -> 503 dengan pesan jelas.
         Path script relay diambil dari config apa adanya; bila file itu
-        tidak ada di vsaas, itu urusan operator (terlihat di log relay).
+        tidak ada di host relay, itu urusan operator (terlihat di log relay).
         Timeout SSH untuk memulai koneksi (bukan untuk selesai): 15 detik.
         """
         self._need_write(user)
-        relay_host = (self.config.get("relay", "vsaas_host", "") or "").strip()
-        relay_port = self.config.getint("relay", "vsaas_port", 9292)
-        relay_user = (self.config.get("relay", "vsaas_user", "root") or "").strip() or "root"
+        relay_host = (self.config.get("relay", "relay_host", "") or "").strip()
+        relay_port = self.config.getint("relay", "relay_port", 22)
+        relay_user = (self.config.get("relay", "relay_user", "root") or "").strip() or "root"
         relay_key = (self.config.get("relay", "relay_ssh_key", "") or "").strip()
         relay_script = (self.config.get("relay", "relay_script",
                         "/opt/cegatan/scripts/relay-sync-kominfo.sh") or "").strip()
@@ -1018,8 +1018,8 @@ class API:
                      "/var/log/cegatan/relay-manual.log") or "").strip()
         if not relay_host:
             raise ApiError(
-                503, "relay SSH belum dikonfigurasi — isi [relay] vsaas_host di "
-                     "cegatan.conf (lihat README bagian relay vsaas)")
+                503, "relay SSH belum dikonfigurasi — isi [relay] relay_host di "
+                     "cegatan.conf (lihat README bagian relay host)")
         if not relay_key or not os.path.isfile(relay_key):
             # L1: jangan bocorkan path key ke klien.
             raise ApiError(
@@ -1037,9 +1037,9 @@ class API:
             # L1: jangan bocorkan path log ke klien.
             raise ApiError(503, "tidak bisa menulis log relay "
                                 "(periksa [relay] di cegatan.conf)")
-        # H8: pin host key vsaas -- jangan accept-new (MITM pada koneksi
+        # H8: pin host key host relay -- jangan accept-new (MITM pada koneksi
         # pertama meracuni known_hosts). /etc/cegatan/known_hosts berisi
-        # fingerprint vsaas yang terverifikasi (diisi saat deploy).
+        # fingerprint host relay yang terverifikasi (diisi saat deploy).
         ssh_cmd = ["ssh", "-i", relay_key, "-p", str(relay_port),
                    "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
                    "-o", "StrictHostKeyChecking=yes",
@@ -1056,7 +1056,7 @@ class API:
                 start_new_session=True, close_fds=True)
         except OSError as exc:
             log_fh.close()
-            raise ApiError(503, "gagal menjalankan ssh ke vsaas: %s" % exc)
+            raise ApiError(503, "gagal menjalankan ssh ke host relay: %s" % exc)
         finally:
             # Anak proses mewarisi fd log; menutup di induk tidak memutus
             # penulisan log oleh ssh.
@@ -1065,15 +1065,15 @@ class API:
             except OSError:
                 pass
         write_audit(self.conn, user["username"], ip, "blacklist.sync-now",
-                    None, {"vsaas_host": relay_host, "vsaas_port": relay_port,
-                           "vsaas_user": relay_user, "script": relay_script,
+                    None, {"relay_host": relay_host, "relay_port": relay_port,
+                           "relay_user": relay_user, "script": relay_script,
                            "pid": proc.pid, "log": relay_log})
         return 202, {
             "started": True,
             "message": "Sync manual dari slave Kominfo dimulai di latar "
                        "belakang; sync penuh butuh beberapa menit. Pantau "
                        "kartu status sync atau log %s." % relay_log,
-            "vsaas_host": relay_host,
+            "relay_host": relay_host,
             "script": relay_script,
             "log": relay_log,
         }, None
@@ -1135,7 +1135,7 @@ class API:
 
     def _trigger_merge_rebuild(self, user):
         """Picu rebuild CDB gabungan di latar belakang: jalankan
-        merge-blacklist.sh (SATU-SATUNYA penulis bl_isp.cdb) tanpa
+        merge-blacklist.sh (SATU-SATUNYA penulis trustpositif.cdb) tanpa
         memblokir respons; log ke merge-manual.log. Bila script belum
         ada, kembalikan status jelas bahwa merge akan jalan pada sync
         berikutnya."""
@@ -1832,7 +1832,7 @@ class API:
                 in_answer = False
             if in_answer and line.strip():
                 answers.append(line.strip())
-        main = self.config.get("paths", "cdb_main", "/var/lib/dnsdist/bl_isp.cdb")
+        main = self.config.get("paths", "cdb_main", "/var/lib/dnsdist/trustpositif.cdb")
         custom_list = self.config.get(
             "paths", "custom_domains",
             os.path.join(_lists_dir(self.config), "custom-domains.txt"))

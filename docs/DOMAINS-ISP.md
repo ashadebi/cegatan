@@ -24,10 +24,10 @@ sini **sama persis** dengan script itu.
 ### 1.1 Catatan jangkauan unduhan
 
 Unduhan langsung dari `trustpositif.komdigi.go.id` **pernah GAGAL dari
-sandbox** (empty reply, 4 Des 2026) tapi **BERHASIL dari vsaas**
+sandbox** (empty reply, 4 Des 2026) tapi **BERHASIL dari relay host**
 (IP Indonesia, HTTP 200). Bila script ini berjalan DI APPLIANCE dan
 host itu tidak terjangkau dari appliance, JANGAN ubah alur utama:
-jalankan script ini DI VSAAS, lalu dorong hasilnya
+jalankan script ini DI RELAY HOST, lalu dorong hasilnya
 (`domains-isp-domains.txt` + `/etc/bird/rtbh-sources/domains-isp.conf`
 + state) ke appliance dan picu `rtbh-merge.sh` di sana.
 
@@ -200,7 +200,7 @@ ke tabel `rtbh4` untuk export BGP ke router.
 
 ### 5.2 Domain → cross-check (BUKAN CDB)
 
-Domain dari `domains_isp` **TIDAK digabung ke `bl_isp.cdb`**. Alasannya:
+Domain dari `domains_isp` **TIDAK digabung ke `trustpositif.cdb`**. Alasannya:
 
 - Domain `domains_isp` sudah tercakup AXFR Kominfo — selisih hanya
   24 domain baru pasca-snapshot + artefak rusak di CDB lama
@@ -229,7 +229,7 @@ juga menjadi input merge (input ketiga blacklist) masih **terbuka**
 ## 6. Menjalankan manual
 
 ```bash
-# Di appliance (atau di vsaas bila host tidak terjangkau dari appliance):
+# Di appliance (atau di relay host bila host tidak terjangkau dari appliance):
 systemctl start cegatan-sync-domains-isp
 
 # Atau langsung script-nya:
@@ -249,7 +249,7 @@ Timer otomatis: harian 03:30 (`cegatan-sync-domains-isp.timer`).
 
 | Gejala | Penyebab + perbaikan |
 |---|---|
-| Unduh gagal (empty reply / timeout) | Host `trustpositif.komdigi.go.id` tidak terjangkau dari mesin ini. Coba dari vsaas (IP Indonesia) — bila berhasil, jalankan script di vsaas lalu dorong hasilnya ke appliance (lihat §1.1). |
+| Unduh gagal (empty reply / timeout) | Host `trustpositif.komdigi.go.id` tidak terjangkau dari mesin ini. Coba dari relay host (IP Indonesia) — bila berhasil, jalankan script di relay host lalu dorong hasilnya ke appliance (lihat §1.1). |
 | File unduhan <100 MB | File kemungkinan terpotong — script menolaknya (`die`). Coba unduh ulang; periksa `--max-time` bila koneksi lambat. |
 | Run DITAHAN (exit 2) | Pagar jumlah (§4) menahan — baca `alasan` di laporan JSON. Bila sumber memang berubah drastis (mis. Komdigi membersihkan daftar), periksa manual lalu reset state (`LAST_IP_COUNT`) bila yakin. |
 | `sort: No such file or directory` (cidrs.tmp) | Kategori kosong (0 CIDR) dan file belum dibuat — bug ini sudah diperbaiki di repo (script `touch` ketiga file dulu). Pastikan script di mesin adalah versi terbaru dari repo. |

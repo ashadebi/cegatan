@@ -187,7 +187,7 @@ state_get_sha() {
 }
 
 # prune_backups <prefix-glob> <simpan> — simpan hanya <simpan> berkas
-# backup terbaru yang cocok dengan prefix (mis. bl_isp.cdb.bak-),
+# backup terbaru yang cocok dengan prefix (mis. trustpositif.cdb.bak-),
 # hapus sisanya (M19). Tanpa-cocok = diam.
 prune_backups() {
     local prefix="$1" keep="${2:-2}"

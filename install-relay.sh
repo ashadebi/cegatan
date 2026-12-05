@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
-# install-relay.sh -- installer RELAY vsaas untuk sync otomatis slave Kominfo
+# install-relay.sh -- installer relay host untuk sync otomatis slave Kominfo
 #
-# *** JALANKAN DI VSAAS (bukan di appliance). ***
+# *** JALANKAN DI HOST RELAY (bukan di appliance). ***
 #
-# Peran relay: vsaas adalah satu-satunya mesin yang punya akses SSH ke
+# Peran relay: host relay adalah satu-satunya mesin yang punya akses SSH ke
 # slave Kominfo (10.1.1.34). Appliance/VM TIDAK ada di allow-transfer
 # zone slave, jadi AXFR langsung dari appliance DITOLAK. Relay bekerja:
 #   timer tiap 30 menit -> cek serial SOA zone trustpositifkominfo di slave
 #   -> bila serial berubah (atau --force), SSH ke slave, AXFR DI slave,
-#      tarik file zona ke vsaas, parse jadi daftar domain
+#      tarik file zona ke host relay, parse jadi daftar domain
 #   -> dorong daftar ke appliance + picu merge-blacklist.sh DI appliance
-#      (SATU bl_isp.cdb efektif; dnsdist reload otomatis tiap 300 detik)
+#      (SATU trustpositif.cdb efektif; dnsdist reload otomatis tiap 300 detik)
 #   -> tulis status JSON (lokal + didorong ke appliance).
 #
 # Script relay (sync-kominfo-axfr.sh) dibuat subagent sync; installer ini
 # HANYA memasang + mengkonfigurasi + memverifikasinya. Bila script itu
 # belum ada di repo, installer GAGAL (relay tidak bisa dipasang).
 #
-# CARA PAKAI (sebagai root, di vsaas, dari root repo cegatan-appliance):
+# CARA PAKAI (sebagai root, di host relay, dari root repo cegatan-appliance):
 #   ./install-relay.sh
 #
 # IDEMPOTEN: aman dijalankan ulang. Config ditulis ulang dari jawaban
@@ -70,7 +70,7 @@ tanya() {
 }
 
 # ------------------------------------------------------------------ cek awal
-[ "$(id -u)" = "0" ] || die "jalankan sebagai root di VSAAS (sudo ./install-relay.sh)"
+[ "$(id -u)" = "0" ] || die "jalankan sebagai root di HOST RELAY (sudo ./install-relay.sh)"
 
 if [ -r /etc/os-release ]; then
     # shellcheck disable=SC1091
@@ -95,21 +95,21 @@ fi
 [ -f "$SCRIPT_DIR/systemd/cegatan-relay-kominfo.service" ] || die "systemd/cegatan-relay-kominfo.service hilang di repo"
 [ -f "$SCRIPT_DIR/systemd/cegatan-relay-kominfo.timer" ] || die "systemd/cegatan-relay-kominfo.timer hilang di repo"
 
-# Default key SSH ke slave: /root/.ssh/id_rsa bila ada (sudah bekerja di
-# vsaas), else /root/.ssh/kominfo-slave.
-if [ -f /root/.ssh/id_rsa ]; then
-    SLAVE_KEY_DEFAULT="/root/.ssh/id_rsa"
-elif [ -f /root/.ssh/kominfo-slave ]; then
-    SLAVE_KEY_DEFAULT="/root/.ssh/kominfo-slave"
+# Default key SSH ke slave: ~/.ssh/id_rsa bila ada (sudah bekerja di
+# host relay), else ~/.ssh/kominfo-slave.
+if [ -f "$HOME/.ssh/id_rsa" ]; then
+    SLAVE_KEY_DEFAULT="$HOME/.ssh/id_rsa"
+elif [ -f "$HOME/.ssh/kominfo-slave" ]; then
+    SLAVE_KEY_DEFAULT="$HOME/.ssh/kominfo-slave"
 else
-    SLAVE_KEY_DEFAULT="/root/.ssh/id_rsa"
+    SLAVE_KEY_DEFAULT="$HOME/.ssh/id_rsa"
 fi
 
-# (H8b) Key KHUSUS relay vsaas -> appliance (bukan /root/.ssh/id_rsa
-# umum -- id_rsa dipakai juga untuk akses interaktif vsaas; bila key
-# relay bocor, yang dicabut hanya key ini, bukan akses vsaas).
+# (H8b) Key KHUSUS relay host -> appliance (bukan ~/.ssh/id_rsa
+# umum -- id_rsa dipakai juga untuk akses interaktif host relay; bila key
+# relay bocor, yang dicabut hanya key ini, bukan akses host relay).
 # Dibuat SEBELUM prompt agar jadi default jawaban APPLIANCE_SSH_KEY.
-RELAY_APPLIANCE_KEY="/root/.ssh/cegatan-relay-appliance"
+RELAY_APPLIANCE_KEY="$HOME/.ssh/cegatan-relay-appliance"
 if [ ! -f "$RELAY_APPLIANCE_KEY" ]; then
     ssh-keygen -t ed25519 -f "$RELAY_APPLIANCE_KEY" -N "" \
         -C "cegatan-relay-appliance@$(hostname)" >/dev/null \
@@ -134,9 +134,9 @@ cek_mode_key() {
 # via ssh-keyscan, tampilkan fingerprint, minta konfirmasi operator
 # (TTY). Non-interaktif: hanya lanjut bila env CEGATAN_TRUST_HOSTKEYS=ya.
 # Setelah dipin, SSH memakai StrictHostKeyChecking=yes + UserKnownHostsFile
-# khusus relay (/root/.ssh/cegatan-relay-known-hosts) agar tidak
-# mencampuri known_hosts utama vsaas.
-RELAY_KNOWN_HOSTS="/root/.ssh/cegatan-relay-known-hosts"
+# khusus relay (~/.ssh/cegatan-relay-known-hosts) agar tidak
+# mencampuri known_hosts utama host relay.
+RELAY_KNOWN_HOSTS="$HOME/.ssh/cegatan-relay-known-hosts"
 pin_hostkey() {
     local host="$1" port="${2:-22}" tmp fp jawab
     touch "$RELAY_KNOWN_HOSTS"
@@ -177,13 +177,13 @@ pin_hostkey() {
 msg "== Pertanyaan instalasi relay (Enter = pakai default) =="
 SLAVE_HOST="$(tanya CEGATAN_SLAVE_HOST "Host slave Kominfo" "$SLAVE_HOST_DEFAULT")"
 SLAVE_USER="$(tanya CEGATAN_SLAVE_USER "User SSH slave Kominfo" "root")"
-SLAVE_SSH_KEY="$(tanya CEGATAN_SLAVE_SSH_KEY "Key SSH vsaas -> slave (path file private key)" "$SLAVE_KEY_DEFAULT")"
+SLAVE_SSH_KEY="$(tanya CEGATAN_SLAVE_SSH_KEY "Key SSH host relay -> slave (path file private key)" "$SLAVE_KEY_DEFAULT")"
 SLAVE_ZONE="$(tanya CEGATAN_SLAVE_ZONE "Nama zone Kominfo" "$SLAVE_ZONE_DEFAULT")"
 APPLIANCE_HOST="$(tanya CEGATAN_APPLIANCE_HOST "Host appliance (IP/hostname VM Cegatan; WAJIB diisi)" "")"
 [ -n "$APPLIANCE_HOST" ] || die "appliance_host wajib diisi (tidak ada default)"
-APPLIANCE_USER="$(tanya CEGATAN_APPLIANCE_USER "User SSH vsaas -> appliance" "root")"
+APPLIANCE_USER="$(tanya CEGATAN_APPLIANCE_USER "User SSH host relay -> appliance" "root")"
 APPLIANCE_SSH_PORT="$(tanya CEGATAN_APPLIANCE_SSH_PORT "Port SSH appliance" "22")"
-APPLIANCE_SSH_KEY="$(tanya CEGATAN_APPLIANCE_SSH_KEY "Key SSH vsaas -> appliance (path file private key)" "$RELAY_APPLIANCE_KEY")"
+APPLIANCE_SSH_KEY="$(tanya CEGATAN_APPLIANCE_SSH_KEY "Key SSH host relay -> appliance (path file private key)" "$RELAY_APPLIANCE_KEY")"
 msg "== Instalasi relay dimulai (slave: ${SLAVE_USER}@${SLAVE_HOST}, appliance: ${APPLIANCE_USER}@${APPLIANCE_HOST}:${APPLIANCE_SSH_PORT}) =="
 
 # --------------------------------------------- validasi input SSH/zone (H8c)
@@ -216,12 +216,12 @@ apt-get install -y dnsutils tinycdb curl ca-certificates python3 openssh-client 
     || die "apt-get install gagal"
 
 # ------------------------------------------------------- verifikasi SSH (1)
-# (a) vsaas -> slave: SSH + dig SOA DI slave (membuktikan akses zone).
+# (a) host relay -> slave: SSH + dig SOA DI slave (membuktikan akses zone).
 # Slave memakai OpenSSH 6.0p1 (Debian 7) -- butuh ssh-rsa SHA1; blok Host
-# kominfo-slave di /root/.ssh/config vsaas sudah mengaturnya (lihat README).
+# kominfo-slave di ~/.ssh/config host relay sudah mengaturnya (lihat README).
 # (H8) Host key slave DIPIN dulu (ssh-keyscan + konfirmasi fingerprint)
 # lalu SSH memakai StrictHostKeyChecking=yes -- accept-new TIDAK dipakai.
-msg "== Verifikasi SSH vsaas -> slave =="
+msg "== Verifikasi SSH host relay -> slave =="
 [ -f "$SLAVE_SSH_KEY" ] || die "key SSH ke slave tidak ada: $SLAVE_SSH_KEY (periksa path, atau buat/pasang key dulu)"
 pin_hostkey "$SLAVE_HOST" 22
 # (L12) File /tmp memakai mktemp (bukan nama tetap -- rawan symlink).
@@ -233,17 +233,17 @@ if ! ssh -i "$SLAVE_SSH_KEY" -o BatchMode=yes -o ConnectTimeout=15 \
         "${SLAVE_USER}@${SLAVE_HOST}" \
         "dig +tcp +short SOA ${SLAVE_ZONE} @127.0.0.1" >"$TMP_SOA" 2>"$TMP_SOA_ERR"; then
     cat "$TMP_SOA_ERR" >&2 || true
-    die "SSH ke slave gagal atau dig SOA di slave gagal. Periksa: (1) ssh ${SLAVE_USER}@${SLAVE_HOST} manual; (2) pubkey vsaas ada di /root/.ssh/authorized_keys di slave; (3) blok Host di /root/.ssh/config vsaas (ssh-rsa SHA1 untuk OpenSSH 6.0p1); (4) dig terpasang di slave."
+    die "SSH ke slave gagal atau dig SOA di slave gagal. Periksa: (1) ssh ${SLAVE_USER}@${SLAVE_HOST} manual; (2) pubkey host relay ada di ~/.ssh/authorized_keys di slave; (3) blok Host di ~/.ssh/config host relay (ssh-rsa SHA1 untuk OpenSSH 6.0p1); (4) dig terpasang di slave."
 fi
 SOA="$(cat "$TMP_SOA")"
 [ -n "$SOA" ] || die "dig SOA di slave tidak mengembalikan jawaban (zone ${SLAVE_ZONE} tidak ada di slave?) -- isi $TMP_SOA kosong"
-ok "SSH vsaas -> slave OK; SOA ${SLAVE_ZONE}: $SOA"
+ok "SSH host relay -> slave OK; SOA ${SLAVE_ZONE}: $SOA"
 
 # ------------------------------------------------------- verifikasi SSH (2)
-# (b) vsaas -> appliance: SSH + tulis ke direktori state (membuktikan
+# (b) host relay -> appliance: SSH + tulis ke direktori state (membuktikan
 # push daftar + status bisa jalan). Host key appliance juga DIPIN
 # (lihat pin_hostkey di atas) -- accept-new TIDAK dipakai.
-msg "== Verifikasi SSH vsaas -> appliance =="
+msg "== Verifikasi SSH host relay -> appliance =="
 [ -f "$APPLIANCE_SSH_KEY" ] || die "key SSH ke appliance tidak ada: $APPLIANCE_SSH_KEY (periksa path)"
 pin_hostkey "$APPLIANCE_HOST" "$APPLIANCE_SSH_PORT"
 TMP_APPL_ERR="$(mktemp /tmp/cegatan-relay-appl.err.XXXXXX)"
@@ -254,14 +254,14 @@ if ! ssh -i "$APPLIANCE_SSH_KEY" -p "$APPLIANCE_SSH_PORT" -o BatchMode=yes \
         "${APPLIANCE_USER}@${APPLIANCE_HOST}" \
         "mkdir -p /var/lib/cegatan && test -w /var/lib/cegatan" 2>"$TMP_APPL_ERR"; then
     cat "$TMP_APPL_ERR" >&2 || true
-    die "SSH ke appliance gagal. Daftarkan PUBLIC KEY relay KHUSUS di appliance (bukan id_rsa umum): cat ${APPLIANCE_SSH_KEY}.pub di vsaas, lalu di appliance tambahkan ke /root/.ssh/authorized_keys dengan command= paksa ke gate relay (lihat akhir output installer ini); atau: ssh-copy-id -i ${APPLIANCE_SSH_KEY} ${APPLIANCE_USER}@${APPLIANCE_HOST} (lalu ganti barisnya dengan command= paksa)."
+    die "SSH ke appliance gagal. Daftarkan PUBLIC KEY relay KHUSUS di appliance (bukan id_rsa umum): cat ${APPLIANCE_SSH_KEY}.pub di host relay, lalu di appliance tambahkan ke ~/.ssh/authorized_keys dengan command= paksa ke gate relay (lihat akhir output installer ini); atau: ssh-copy-id -i ${APPLIANCE_SSH_KEY} ${APPLIANCE_USER}@${APPLIANCE_HOST} (lalu ganti barisnya dengan command= paksa)."
 fi
-ok "SSH vsaas -> appliance OK"
+ok "SSH host relay -> appliance OK"
 
 # -------------------------------------------------------------- direktori
 mkdir -p /etc/cegatan /var/lib/cegatan "$LISTS_DIR" /var/lib/cegatan/sync-runs \
     /var/log/cegatan /var/lock/cegatan /opt/cegatan/scripts/lib
-# (M14) /var/lib/cegatan di vsaas hanya dipakai service relay (root) --
+# (M14) /var/lib/cegatan di host relay hanya dipakai service relay (root) --
 # 750, bukan 755. /var/log + /var/lock tetap 755 (log boleh dibaca).
 chmod 750 /var/lib/cegatan "$LISTS_DIR"
 ok "direktori state dibuat"
@@ -284,7 +284,7 @@ ok "script relay ter-deploy sebagai /opt/cegatan/scripts/sync-kominfo-axfr.sh"
 # File ini DIMILIKI install-relay.sh (ditulis ulang tiap jalan dari jawaban
 # + default; backup dulu bila ada). Bila file lama punya section di luar
 # [general]/[kominfo]/[relay], peringatkan (isinya akan hilang).
-msg "== Tulis /etc/cegatan/cegatan.conf (vsaas) =="
+msg "== Tulis /etc/cegatan/cegatan.conf (host relay) =="
 if [ -f "$CEGATAN_CONF" ]; then
     backup_file "$CEGATAN_CONF"
     if grep -qE '^\[(server|paths|dnsdist|unbound|bird|metrics|security|rtbh|domains_isp|custom|merge)\]' "$CEGATAN_CONF"; then
@@ -292,10 +292,10 @@ if [ -f "$CEGATAN_CONF" ]; then
     fi
 fi
 cat > "$CEGATAN_CONF" <<EOF
-# cegatan.conf -- RELAY VSAAS (ditulis install-relay.sh; jangan edit manual
+# cegatan.conf -- RELAY HOST (ditulis install-relay.sh; jangan edit manual
 # bila tidak perlu -- jalankan install-relay.sh ulang untuk mengubahnya).
 # Bagian [kominfo] = parameter sync; [relay] = koneksi + tujuan push.
-# (Script relay TIDAK membangun CDB di vsaas dan TIDAK mendorong CDB:
+# (Script relay TIDAK membangun CDB di host relay dan TIDAK mendorong CDB:
 # CDB efektif dibangun merge-blacklist.sh DI appliance. Jadi tidak ada
 # lagi kunci cdb_file / cdb_staging_file / list_staging_file di sini.)
 
@@ -326,7 +326,7 @@ serial_state_file = ${SERIAL_FILE}
 status_file = ${STATUS_FILE}
 relay_ssh_key = /etc/cegatan/relay_ssh_key
 EOF
-# (M14) cegatan.conf vsaas berisi path key SSH + host internal -- 640
+# (M14) cegatan.conf host relay berisi path key SSH + host internal -- 640
 # root:root (bukan 644). Service relay jalan sebagai root, jadi 640 cukup.
 chmod 640 "$CEGATAN_CONF"
 ok "config relay ditulis (mode 640 root:root)"
@@ -368,7 +368,7 @@ fi
 cat <<EOF
 
 ======================================================================
-  INSTALASI RELAY CEGATAN SELESAI (VSAAS)
+  INSTALASI RELAY CEGATAN SELESAI (HOST RELAY)
 ======================================================================
   Timer   : cegatan-relay-kominfo.timer (tiap 30 menit, :00/:30)
   Script  : /opt/cegatan/scripts/sync-kominfo-axfr.sh
@@ -377,14 +377,14 @@ cat <<EOF
   Serial  : ${SERIAL_FILE} (serial SOA terakhir yang di-sync)
 
   KUNCI RELAY (H8b) -- DAFTARKAN DI APPLIANCE (sebagai root, di VM):
-    Pubkey relay khusus (bukan id_rsa umum vsaas):
+    Pubkey relay khusus (bukan id_rsa umum milik host relay):
       cat ${APPLIANCE_SSH_KEY}.pub
-    Tambahkan ke /root/.ssh/authorized_keys DI APPLIANCE dengan
+    Tambahkan ke ~/.ssh/authorized_keys DI APPLIANCE dengan
     command= paksa ke gate relay (gate terpasang install.sh di
     /opt/cegatan/bin/cegatan-relay-gate) -- key ini lalu HANYA bisa
     scp daftar/status + mkdir + merge, BUKAN shell root ke appliance:
-      echo 'command="/opt/cegatan/bin/cegatan-relay-gate",no-port-forwarding,no-agent-forwarding,no-pty,from="<IP-vsaas>",restrict $(cat ${APPLIANCE_SSH_KEY}.pub)' >> /root/.ssh/authorized_keys
-    Ganti <IP-vsaas> dengan IP vsaas. CATATAN: gate hanya bekerja
+      echo 'command="/opt/cegatan/bin/cegatan-relay-gate",no-port-forwarding,no-agent-forwarding,no-pty,from="<IP-RELAY>",restrict $(cat ${APPLIANCE_SSH_KEY}.pub)' >> ~/.ssh/authorized_keys
+    Ganti <IP-RELAY> dengan IP host relay. CATATAN: gate hanya bekerja
     dengan scp mode LEGACY -- sync-kominfo-axfr.sh HARUS memakai
     "scp -O" (scp modern/SFTP tidak membawa SSH_ORIGINAL_COMMAND
     sehingga gate menolaknya; bila script masih memakai scp tanpa -O,

@@ -399,7 +399,7 @@
   function syncStatusCard(sync, canSync) {
     var btn = canSync
       ? '<div style="margin-top:12px"><button class="btn btn-accent" id="btn-sync-now">Sync sekarang</button> ' +
-        '<span class="muted">Menjalankan script relay di vsaas (--force) di latar belakang; sync penuh butuh beberapa menit.</span></div>'
+        '<span class="muted">Menjalankan script relay di host relay (--force) di latar belakang; sync penuh butuh beberapa menit.</span></div>'
       : '';
     if (sync.available === false) {
       return '<div class="card" style="margin-top:16px"><h2>Status sync slave Kominfo</h2>' +
@@ -415,7 +415,7 @@
     }
     if (failed) {
       alerts += '<div class="alert alert-err"><strong>Sync terakhir GAGAL.</strong>' +
-        (sync.last_error ? ' ' + A.esc(sync.last_error) : ' Periksa log relay di vsaas.') + '</div>';
+        (sync.last_error ? ' ' + A.esc(sync.last_error) : ' Periksa log relay di host relay.') + '</div>';
     }
     var statusTxt = sync.last_sync_status;
     var statusHtml = statusTxt === 'ok' ? badge('Sukses', 'ok')
@@ -450,10 +450,10 @@
     }).join(' ');
   }
 
-  /* Kartu daftar gabungan (merge): SATU file efektif bl_isp.cdb. */
+  /* Kartu daftar gabungan (merge): SATU file efektif trustpositif.cdb. */
   function mergeCard(merge) {
-    var head = '<div class="card" style="margin-top:16px"><h2>Daftar gabungan (merge) — satu file efektif bl_isp.cdb</h2>' +
-      '<p class="card-sub">Sync otomatis dari slave Kominfo dan sumber custom operator digabung oleh merge-blacklist.sh ke <strong>satu file efektif bl_isp.cdb</strong>. Tidak ada lagi file custom terpisah. Mematikan satu sumber hanya mengeluarkan entrinya dari gabungan — sumber lain tidak terganggu.</p>';
+    var head = '<div class="card" style="margin-top:16px"><h2>Daftar gabungan (merge) — satu file efektif trustpositif.cdb</h2>' +
+      '<p class="card-sub">Sync otomatis dari slave Kominfo dan sumber custom operator digabung oleh merge-blacklist.sh ke <strong>satu file efektif trustpositif.cdb</strong>. Tidak ada lagi file custom terpisah. Mematikan satu sumber hanya mengeluarkan entrinya dari gabungan — sumber lain tidak terganggu.</p>';
     if (!merge || merge.available === false) {
       return head + '<p class="muted">' + A.esc(merge && merge.note ? merge.note : 'Manifest merge belum tersedia — merge-blacklist.sh belum pernah jalan.') + '</p></div>';
     }
@@ -471,7 +471,7 @@
       '<dt>Merge terakhir</dt><dd>' + A.esc(A.fmtWIB(merge.merged_at)) + '</dd>' +
       '<dt>Ukuran CDB</dt><dd class="num">' + A.fmtBytes(merge.cdb_bytes) + '</dd>' +
       '<dt>SHA256 CDB</dt><dd class="mono" style="word-break:break-all">' + A.esc(merge.cdb_sha256 || '—') + '</dd>' +
-      '<dt>Path CDB</dt><dd class="mono">' + A.esc(merge.cdb_path || '/var/lib/dnsdist/bl_isp.cdb') + '</dd></dl></div>';
+      '<dt>Path CDB</dt><dd class="mono">' + A.esc(merge.cdb_path || '/var/lib/dnsdist/trustpositif.cdb') + '</dd></dl></div>';
   }
 
   /* Panel "File sumber" blacklist (Fitur 2): metadata per sumber. */
@@ -534,7 +534,7 @@
         var totalRec = A.pick(merge, ['total_unique'], A.pick(main, ['records']));
         viewEl.innerHTML =
           '<div class="grid grid-3">' +
-          statCard('Jumlah record CDB', A.fmtNum(totalRec), 'domain terblokir (satu file efektif bl_isp.cdb)') +
+          statCard('Jumlah record CDB', A.fmtNum(totalRec), 'domain terblokir (satu file efektif trustpositif.cdb)') +
           statCard('Serial zona Kominfo', A.esc(A.pick(sync, ['serial'], '—')), 'dari slave Kominfo') +
           statCard('Merge terakhir', A.esc(A.fmtAgo(A.pick(merge, ['merged_at'], A.pick(sync, ['last_sync_at'])))), A.esc(A.fmtWIB(A.pick(merge, ['merged_at'], A.pick(sync, ['last_sync_at']))))) +
           '</div>' +
@@ -574,7 +574,7 @@
         var syncBtn = document.getElementById('btn-sync-now');
         if (syncBtn) {
           syncBtn.addEventListener('click', function () {
-            confirmDlg({ title: 'Sync sekarang', body: 'Jalankan sync manual dari slave Kominfo sekarang? Script relay di vsaas dijalankan dengan --force di latar belakang; sync penuh butuh beberapa menit.', okLabel: 'Ya, sync sekarang' })
+            confirmDlg({ title: 'Sync sekarang', body: 'Jalankan sync manual dari slave Kominfo sekarang? Script relay di host relay dijalankan dengan --force di latar belakang; sync penuh butuh beberapa menit.', okLabel: 'Ya, sync sekarang' })
               .then(function (ok) {
                 if (!ok) return;
                 syncBtn.disabled = true;
@@ -607,7 +607,7 @@
       }).join('') : emptyRow(7, 'Belum ada sumber blacklist custom.');
       var report = A.asObject(A.asObject(d).last_parse_report || {});
       viewEl.innerHTML =
-        '<div class="panel note">Semua sumber — sync otomatis Kominfo dan sumber custom — digabung ke <strong>satu file efektif bl_isp.cdb</strong>. ' +
+        '<div class="panel note">Semua sumber — sync otomatis Kominfo dan sumber custom — digabung ke <strong>satu file efektif trustpositif.cdb</strong>. ' +
         'Sumber custom <strong>menambah</strong> daftar utama, tidak pernah menghapus entri dari sumber Kominfo. ' +
         'Mengaktifkan/menonaktifkan sumber akan me-rebuild CDB gabungan; sumber yang dimatikan tidak mengganggu sumber lain. ' +
         'Whitelist selalu menang atas entri custom yang bertabrakan. <a href="/help-parsing">Lihat panduan format daftar →</a></div>' +
@@ -725,7 +725,7 @@
             var toActive = btn.getAttribute('data-active') !== '1';
             confirmDlg({ title: toActive ? 'Aktifkan sumber' : 'Nonaktifkan sumber',
               body: toActive ? 'Sumber ini kembali ikut dalam CDB gabungan setelah rebuild.' : 'Sumber ini keluar dari CDB gabungan setelah rebuild; sumber lain tidak terganggu.',
-              detail: 'Sumber: ' + A.pick(row, ['name', 'nama']) + '\nPerubahan akan me-rebuild CDB gabungan (bl_isp.cdb).',
+              detail: 'Sumber: ' + A.pick(row, ['name', 'nama']) + '\nPerubahan akan me-rebuild CDB gabungan (trustpositif.cdb).',
               okLabel: toActive ? 'Ya, aktifkan' : 'Ya, nonaktifkan' })
               .then(function (ok) {
                 if (!ok) return;

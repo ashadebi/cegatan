@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
 # sync-domains-isp.sh — unduh file domains_isp Komdigi, pisahkan domain/IP/CIDR.
 #
-# MODEL SATU FILE: domain dari domains_isp TIDAK digabung ke bl_isp.cdb
+# MODEL SATU FILE: domain dari domains_isp TIDAK digabung ke trustpositif.cdb
 # (sudah tercakup AXFR Kominfo — selisih hanya 24 domain baru pasca-
 # snapshot + artefak rusak di CDB lama). Script ini TETAP menulis lapis
 # RTBH /32 + daftar domain untuk cross-check + laporan seperti semula.
 #
 # CATATAN JANGKAUAN: unduhan langsung dari trustpositif.komdigi.go.id
 # pernah GAGAL dari sandbox (empty reply, 4 Des 2026) tapi BERHASIL dari
-# vsaas (IP Indonesia, HTTP 200). Bila script ini berjalan DI APPLIANCE
+# host relay (IP Indonesia, HTTP 200). Bila script ini berjalan DI APPLIANCE
 # dan host itu tidak terjangkau dari appliance, JANGAN ubah alur utama:
-# jalankan script ini DI VSAAS, lalu dorong hasilnya (domains-isp-
+# jalankan script ini DI HOST RELAY, lalu dorong hasilnya (domains-isp-
 # domains.txt + /etc/bird/rtbh-sources/domains-isp.conf + state) ke
 # appliance dan picu rtbh-merge.sh di sana.
 #
 # Sumber: https://trustpositif.komdigi.go.id/assets/db/domains_isp
-# Fakta terverifikasi (4 Des 2026, di vsaas): ~222 MB, 10.342.398 baris,
+# Fakta terverifikasi (4 Des 2026, di host relay): ~222 MB, 10.342.398 baris,
 # 828 IPv4 polos (IDENTIK dengan 828 IP CDB lama), 0 CIDR, 16 baris rusak
 # (contoh: "ttn.situs.live:29780", "slotb?t.com").
 #
@@ -109,7 +109,7 @@ if ! curl -fL --proto =https --max-time 900 --max-filesize 1000000000 \
         --retry 3 --retry-delay 10 --connect-timeout 30 \
         -o "$DL_TMP" "$URL" 2>"$TMPDIR_WORK/curl.err"; then
     log "curl gagal: $(tail -5 "$TMPDIR_WORK/curl.err")"
-    die "unduh domains_isp gagal — bila host tidak terjangkau dari mesin ini, jalankan script ini di vsaas lalu dorong hasilnya ke appliance (lihat catatan jangkauan di header)"
+    die "unduh domains_isp gagal — bila host tidak terjangkau dari mesin ini, jalankan script ini di host relay lalu dorong hasilnya ke appliance (lihat catatan jangkauan di header)"
 fi
 SIZE_DL="$(file_bytes "$DL_TMP")"
 SHA_DL="$(sha256_file "$DL_TMP")"

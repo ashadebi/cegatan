@@ -1,13 +1,13 @@
 # cegatan-relay-kominfo.timer -- tiap 30 menit (menit :00 dan :30)
 #
-# *** TIMER INI DIPASANG DI VSAAS (oleh install-relay.sh), BUKAN DI APPLIANCE. ***
+# *** TIMER INI DIPASANG DI HOST RELAY (oleh install-relay.sh), BUKAN DI APPLIANCE. ***
 # Timer ini yang menjalankan relay: cek perubahan serial zone Kominfo
 # (serial-triggered -- bila serial sama, sync tetap jalan penuh untuk
 # saat ini; short-circuit serial murni masih TODO subagent sync, lihat
 # README "Sinkronisasi otomatis slave Kominfo").
 
 [Unit]
-Description=Cegatan relay Kominfo (tiap 30 menit, VSAAS)
+Description=Cegatan relay Kominfo (tiap 30 menit, HOST RELAY)
 
 [Timer]
 OnCalendar=*:0/30

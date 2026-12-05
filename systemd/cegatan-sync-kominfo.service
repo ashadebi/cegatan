@@ -2,7 +2,7 @@
 #
 # Menjalankan sync-kominfo-axfr.sh (mode ssh ke slave). Service ini
 # jalan DI APPLIANCE dan HANYA dipakai bila appliance bisa SSH langsung
-# ke slave Kominfo. Jalur UTAMA adalah relay di vsaas
+# ke slave Kominfo. Jalur UTAMA adalah relay host
 # (cegatan-relay-kominfo.service, dipasang install-relay.sh) -- JANGAN
 # aktifkan service ini bersamaan dengan relay: keduanya menulis daftar
 # Kominfo yang sama dan akan saling menimpa tanpa lock lintas mesin.
@@ -27,12 +27,12 @@ StandardError=journal
 # cegatan-sync-domains-isp.service soal CapabilityBoundingSet).
 #   ProtectSystem=strict + ReadWritePaths. Script ini menulis:
 #     /var/lib/cegatan (zone, daftar, status, serial, sync-runs),
-#     /var/lib/dnsdist (bl_isp.cdb via merge-blacklist.sh),
+#     /var/lib/dnsdist (trustpositif.cdb via merge-blacklist.sh),
 #     /var/log/cegatan (log), /var/lock/cegatan (flock),
-#     /root/.ssh (known_hosts saat StrictHostKeyChecking=accept-new
+#     ~/.ssh (known_hosts saat StrictHostKeyChecking=accept-new
 #     menerima host key baru -- butuh tulis).
 #   TANPA ProtectHome=yes: script SSH sebagai root memakai
-#     /root/.ssh/id_rsa (default) -- ProtectHome=yes membuat /root
+#     ~/.ssh/id_rsa (default) -- ProtectHome=yes membuat direktori home root
 #     tidak bisa diakses dan SSH gagal.
 NoNewPrivileges=yes
 ProtectSystem=strict

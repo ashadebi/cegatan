@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# merge-blacklist.sh — gabung daftar domain per sumber jadi SATU bl_isp.cdb efektif.
+# merge-blacklist.sh — gabung daftar domain per sumber jadi SATU trustpositif.cdb efektif.
 #
-# Script ini adalah SATU-SATUNYA penulis /var/lib/dnsdist/bl_isp.cdb.
+# Script ini adalah SATU-SATUNYA penulis /var/lib/dnsdist/trustpositif.cdb.
 # Dijalankan DI APPLIANCE (tempat dnsdist berada), dipicu oleh
 # sync-kominfo-axfr.sh (relay, setelah dorong kominfo-domains.txt),
 # sync-custom-blacklist.sh (setelah tulis custom-domains.txt), atau
@@ -30,7 +30,7 @@
 #                "entries":1234,"file":"custom/<slug>.txt"}],
 #    "total_unique":10342000,"overlap_kominfo_custom":500,
 #    "cdb_sha256":"...","cdb_bytes":469941447,
-#    "cdb_path":"/var/lib/dnsdist/bl_isp.cdb"}
+#    "cdb_path":"/var/lib/dnsdist/trustpositif.cdb"}
 # Hanya sumber enabled yang masuk manifest (sumber nonaktif tidak ikut
 # CDB efektif). Bila custom-sources.json tidak ada / tidak bisa dibaca,
 # custom-domains.txt dipakai apa adanya dan manifest mencatat satu
@@ -50,7 +50,7 @@
 #
 # Kunci config (default dalam kurung):
 #   [paths] lists_dir     /var/lib/cegatan/lists
-#   [paths] cdb_main      /var/lib/dnsdist/bl_isp.cdb
+#   [paths] cdb_main      /var/lib/dnsdist/trustpositif.cdb
 #   [paths] manifest      /var/lib/cegatan/lists/merge-manifest.json
 #   [paths] custom_sources /etc/cegatan/custom-sources.json
 #   [merge] drop_threshold_pct 20
@@ -86,7 +86,7 @@ fi
 need_cmd sort comm wc sha256sum python3
 
 LISTS_DIR="$(cfg_get paths lists_dir /var/lib/cegatan/lists)"
-CDB_FILE="$(cfg_get paths cdb_main /var/lib/dnsdist/bl_isp.cdb)"
+CDB_FILE="$(cfg_get paths cdb_main /var/lib/dnsdist/trustpositif.cdb)"
 MANIFEST_FILE="$(cfg_get paths manifest "$LISTS_DIR/merge-manifest.json")"
 SOURCES_JSON="$(cfg_get paths custom_sources /etc/cegatan/custom-sources.json)"
 DROP_THR="$(cfg_get merge drop_threshold_pct 20)"
@@ -269,8 +269,8 @@ EOF
 fi
 
 # --- 5. Bangun CDB baru (prosedur terverifikasi) ---
-CDB_INPUT_NEW="$TMPDIR_WORK/bl_isp-input.new"
-CDB_NEW="$TMPDIR_WORK/bl_isp.cdb.new"
+CDB_INPUT_NEW="$TMPDIR_WORK/trustpositif-input.new"
+CDB_NEW="$TMPDIR_WORK/trustpositif.cdb.new"
 awk '{ printf "+%d,0:%s->\n", length($0), $0 }' "$TMPDIR_WORK/merged.sorted" > "$CDB_INPUT_NEW"
 printf "\n" >> "$CDB_INPUT_NEW"
 rm -f "$CDB_NEW"

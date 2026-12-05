@@ -34,8 +34,8 @@ appliance **tidak ada di allow-transfer** zone `trustpositifkominfo` —
 
 | Item | Nilai |
 |---|---|
-| OS | Debian 12/13 (mesin yang sama boleh dipakai untuk layanan lain, mis. vsaas) |
-| Akses | root; key SSH ke slave Kominfo (`/root/.ssh/id_rsa` atau key lain) |
+| OS | Debian 12/13 (mesin yang sama boleh dipakai untuk layanan lain) |
+| Akses | root; key SSH ke slave Kominfo (`~/.ssh/id_rsa` atau key lain) |
 | Paket | hanya `dnsutils tinycdb curl ca-certificates python3 openssh-client` |
 
 Tanpa relay, opsi sync langsung dari appliance tetap ada (installer
@@ -65,14 +65,14 @@ apt-get install -y prometheus-node-exporter
 | `unbound` | Rekursor di belakang dnsdist (`127.0.0.1:5353`), DNSSEC + cache |
 | `bird2` | Penampung route blackhole RTBH + sesi BGP pasif ke router (AS 65001, port 179) |
 | `python3` | Dashboard (stdlib saja, tanpa pip/venv) + helper validasi installer |
-| `tinycdb` | Tool `cdb` — membangun dan menguji file blacklist `bl_isp.cdb` |
+| `tinycdb` | Tool `cdb` — membangun dan menguji file blacklist `trustpositif.cdb` |
 | `dnsutils` | `dig` — uji DNS dan AXFR |
 | `curl` | Unduh `domains_isp` + blacklist custom |
 | `ca-certificates` | Verifikasi TLS saat unduh |
 | `sudo` | Dashboard (user `cegatan`) menjalankan shim root yang diizinkan |
 | `unbound-anchor` | Trust anchor DNSSEC (`root.key`) |
 | `iproute2` | `ip address` (nexthop RTBH `192.0.2.1/32` di `lo`) + `ss` |
-| `openssh-client` | SSH relay (vsaas ↔ slave, appliance ↔ vsaas) |
+| `openssh-client` | SSH relay (relay host ↔ slave, appliance ↔ relay host) |
 | `prometheus-node-exporter` | (opsional) metrik host untuk Prometheus |
 
 Versi yang terverifikasi berjalan (Debian 13, 4 Des 2026): dnsdist
@@ -80,7 +80,7 @@ Versi yang terverifikasi berjalan (Debian 13, 4 Des 2026): dnsdist
 (dnsdist 1.8.3, Unbound 1.19.2, BIRD 2.14) config yang sama lolos
 validasi — lihat "Temuan validasi" di `README.md`.
 
-### 2.2 Relay (`install-relay.sh`, dijalankan DI VSAAS)
+### 2.2 Relay (`install-relay.sh`, dijalankan DI RELAY HOST)
 
 ```bash
 apt-get install -y dnsutils tinycdb curl ca-certificates python3 openssh-client
@@ -115,7 +115,7 @@ environment variable — lihat header `install.sh`.
 | URL domains_isp | `https://trustpositif.komdigi.go.id/assets/db/domains_isp` | |
 | Username admin dashboard | `admin` | |
 | Password admin dashboard | *(ditanya tanpa echo, 2x)* | **Minimal 12 karakter**; ditolak bila sama dengan username/`admin`/`cegatan`. Disalurkan ke `--create-admin` via file sementara mode 600 (bukan env/argv) |
-| Sync-kominfo langsung? | `tidak` | Default **tidak** — pakai relay vsaas |
+| Sync-kominfo langsung? | `tidak` | Default **tidak** — pakai relay host |
 
 ### 3.2 Yang dilakukan installer (ringkas)
 
@@ -140,7 +140,7 @@ environment variable — lihat header `install.sh`.
    sebelum sync pertama.
 9. `unbound-control-setup` + `unbound-anchor` + perbaiki kepemilikan
    `root.key` (`root:unbound`, 664).
-10. Buat key relay appliance → vsaas (`/etc/cegatan/relay_ssh_key`,
+10. Buat key relay appliance → relay host (`/etc/cegatan/relay_ssh_key`,
     ed25519, 600) + gate paksa relay
     (`/opt/cegatan/bin/cegatan-relay-gate`, 755).
 11. Generate **password BGP** acak (base64 24 byte, simpan di
@@ -207,18 +207,18 @@ systemctl restart dnsdist
 
 ---
 
-## 4. Instalasi relay (di vsaas)
+## 4. Instalasi relay (di relay host)
 
 ```bash
-# Sebagai root DI VSAAS, dari root repo cegatan-appliance:
+# Sebagai root DI RELAY HOST, dari root repo cegatan-appliance:
 ./install-relay.sh
 ```
 
 Installer relay menanyakan slave (default `10.1.1.34`, user `root`, zone
-`trustpositifkominfo`, key default `/root/.ssh/id_rsa` bila ada) dan
+`trustpositifkominfo`, key default `~/.ssh/id_rsa` bila ada) dan
 appliance tujuan (host **wajib diisi**, user `root`, port `22`, key
-default **key khusus relay** `/root/.ssh/cegatan-relay-appliance` yang
-dibuat installer ini — bukan `/root/.ssh/id_rsa` umum). Nilai host/user
+default **key khusus relay** `~/.ssh/cegatan-relay-appliance` yang
+dibuat installer ini — bukan `~/.ssh/id_rsa` umum). Nilai host/user
 divalidasi, mode private key ditolak bila lebih longgar dari 600, dan
 host key slave + appliance **dipin** via `ssh-keyscan` + konfirmasi
 fingerprint (bukan `StrictHostKeyChecking=accept-new`).
@@ -226,12 +226,12 @@ fingerprint (bukan `StrictHostKeyChecking=accept-new`).
 Yang dilakukan installer relay:
 
 1. Install paket relay saja (lihat §2.2) — **tanpa** dnsdist/unbound/bird2.
-2. Verifikasi SSH vsaas → slave (dig SOA di slave) dan vsaas → appliance.
+2. Verifikasi SSH relay host → slave (dig SOA di slave) dan relay host → appliance.
    Gagal = instalasi berhenti dengan instruksi.
 3. Deploy script relay + `lib/common.sh` ke `/opt/cegatan/scripts/`.
-4. Tulis `/etc/cegatan/cegatan.conf` (vsaas) bagian `[general]`,
+4. Tulis `/etc/cegatan/cegatan.conf` (relay host) bagian `[general]`,
    `[kominfo]`, `[relay]` (backup dulu bila ada) — mode **640 `root:root`**;
-   `/var/lib/cegatan` di vsaas mode **750**.
+   `/var/lib/cegatan` di relay host mode **750**.
 5. Deploy `cegatan-relay-kominfo.service` + `.timer` ke
    `/etc/systemd/system` **apa adanya** (salin; tidak ada token
    `@...@` yang disubstitusi — unit membaca semua parameter dari
@@ -242,47 +242,47 @@ Yang dilakukan installer relay:
 
 ### 4.1 Prasyarat SSH tiga arah
 
-**(a) vsaas → slave Kominfo** — vsaas sudah punya `/root/.ssh/id_rsa`
-(RSA 4096). Verifikasi dari vsaas:
+**(a) relay host → slave Kominfo** — relay host sudah punya `~/.ssh/id_rsa`
+(RSA 4096). Verifikasi dari relay host:
 
 ```bash
 ssh root@10.1.1.34
 # lalu, di slave: dig +tcp +short SOA trustpositifkominfo @127.0.0.1
 ```
 
-Bila belum ada akses: pasang pubkey vsaas ke slave
-(`cat /root/.ssh/id_rsa.pub` di vsaas → tempel ke
-`/root/.ssh/authorized_keys` di slave, user `root`). Perhatian: slave
+Bila belum ada akses: pasang pubkey relay host ke slave
+(`cat ~/.ssh/id_rsa.pub` di relay host → tempel ke
+`~/.ssh/authorized_keys` di slave, user `root`). Perhatian: slave
 memakai OpenSSH 6.0p1 (Debian 7) yang butuh ssh-rsa SHA1 — blok `Host
-kominfo-slave` di `/root/.ssh/config` vsaas sudah mengaturnya; jangan
+kominfo-slave` di `~/.ssh/config` relay host sudah mengaturnya; jangan
 hapus blok itu.
 
-**(b) vsaas → VM appliance** (untuk dorong daftar + picu merge):
+**(b) relay host → VM appliance** (untuk dorong daftar + picu merge):
 
 Key yang dipakai adalah key **khusus relay** yang dibuat
-`install-relay.sh` (`/root/.ssh/cegatan-relay-appliance`, ed25519, 600)
-— **bukan** `/root/.ssh/id_rsa` umum vsaas. Daftarkan pubkey-nya DI
+`install-relay.sh` (`~/.ssh/cegatan-relay-appliance`, ed25519, 600)
+— **bukan** `~/.ssh/id_rsa` umum relay host. Daftarkan pubkey-nya DI
 APPLIANCE dengan `command=` paksa ke gate relay:
 
 ```bash
-# Di vsaas, tampilkan pubkey relay khusus:
-cat /root/.ssh/cegatan-relay-appliance.pub
-# Di appliance (root), tambahkan ke /root/.ssh/authorized_keys:
-echo 'command="/opt/cegatan/bin/cegatan-relay-gate",no-port-forwarding,no-agent-forwarding,no-pty,from="<IP-VSAAS>",restrict <ISI-PUBKEY-DI-ATAS>' >> /root/.ssh/authorized_keys
+# Di relay host, tampilkan pubkey relay khusus:
+cat ~/.ssh/cegatan-relay-appliance.pub
+# Di appliance (root), tambahkan ke ~/.ssh/authorized_keys:
+echo 'command="/opt/cegatan/bin/cegatan-relay-gate",no-port-forwarding,no-agent-forwarding,no-pty,from="<IP-RELAY>",restrict <ISI-PUBKEY-DI-ATAS>' >> ~/.ssh/authorized_keys
 ```
 
-Ganti `<IP-VSAAS>` dengan IP vsaas. Gate hanya mengizinkan perintah
+Ganti `<IP-RELAY>` dengan IP relay host. Gate hanya mengizinkan perintah
 yang dipakai `sync-kominfo-axfr.sh` — key ini **bukan** shell root ke
 appliance; perintah lain ditolak. **Penting:** gate hanya bekerja
 dengan scp mode **legacy** — script relay harus memakai `scp -O`.
 
-**(c) appliance → vsaas** (tombol "Sync sekarang" manual dari dashboard):
+**(c) appliance → relay host** (tombol "Sync sekarang" manual dari dashboard):
 
 ```bash
 # Di appliance, tampilkan pubkey (juga dicetak di akhir install.sh):
 cat /etc/cegatan/relay_ssh_key.pub
-# Di vsaas (root), tambahkan ke authorized_keys dengan command= paksa:
-echo 'command="/opt/cegatan/scripts/sync-kominfo-axfr.sh --force",no-port-forwarding,no-agent-forwarding,no-pty,from="<IP-APPLIANCE>",restrict <ISI-PUBKEY-DI-ATAS>' >> /root/.ssh/authorized_keys
+# Di relay host (root), tambahkan ke authorized_keys dengan command= paksa:
+echo 'command="/opt/cegatan/scripts/sync-kominfo-axfr.sh --force",no-port-forwarding,no-agent-forwarding,no-pty,from="<IP-APPLIANCE>",restrict <ISI-PUBKEY-DI-ATAS>' >> ~/.ssh/authorized_keys
 ```
 
 `command=` di atas **harus sama persis** dengan yang dikirim tombol sync
@@ -292,7 +292,7 @@ dashboard: `"<relay_script> --force"` (lihat `[relay] relay_script` di
 ### 4.2 Verifikasi relay
 
 ```bash
-# Di vsaas:
+# Di relay host:
 # Cek serial + apakah sync akan jalan (tanpa AXFR, tanpa ubah apa pun):
 /opt/cegatan/scripts/sync-kominfo-axfr.sh --check-only
 # Paksa sync penuh (abaikan serial):
@@ -373,7 +373,7 @@ reload layanan terkait.
 |---|---|
 | `install.sh` menolak: "OS tidak didukung" | Bukan Debian 12/13 (mis. Ubuntu). Lihat §5 untuk porting manual. |
 | dnsdist gagal start, port 53 dipakai | `ss -lunp \| grep ':53'` — bila systemd-resolved, lihat §3.4. |
-| dnsdist tidak membaca CDB / blacklist tidak jalan | (1) CDB **harus 644**; (2) direktori `/var/lib/dnsdist` **harus 755** (traversal `_dnsdist`); (3) uji `runuser -u _dnsdist -- cdb -q /var/lib/dnsdist/bl_isp.cdb pornhub.com` (harap rc=0). |
+| dnsdist tidak membaca CDB / blacklist tidak jalan | (1) CDB **harus 644**; (2) direktori `/var/lib/dnsdist` **harus 755** (traversal `_dnsdist`); (3) uji `runuser -u _dnsdist -- cdb -q /var/lib/dnsdist/trustpositif.cdb pornhub.com` (harap rc=0). |
 | `dnsdist --check-config` gagal sebagai `_dnsdist` tapi lolos sebagai root | Periksa mode `acl.conf`/`whitelist.lua` (640 `cegatan:_dnsdist`) dan `/var/lib/dnsdist` (755). |
 | BIRD: tabel `rtbh4` kosong | Nexthop `192.0.2.1` tidak on-link: `ip address show dev lo \| grep 192.0.2.1` — bila kosong, `ip address add 192.0.2.1/32 dev lo` + periksa drop-in bird, lalu `systemctl restart bird`. |
 | BIRD: sesi BGP tidak established | Normal bila router belum dikonfigurasi (AS 65001, port 179). Bila router sudah dikonfigurasi tapi tetap tidak naik: periksa password BGP (`/etc/bird/bgp_password`, 600, root-only) + `ttl security` aktif di kedua sisi (bila router multi-hop, hapus `ttl security`, set `multihop N`). |

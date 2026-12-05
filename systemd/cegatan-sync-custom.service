@@ -3,7 +3,7 @@
 # Menjalankan sync-custom-blacklist.sh: baca daftar sumber dari
 # /etc/cegatan/custom-sources.json (ditulis dashboard), unduh + parse
 # tiap sumber aktif, tulis daftar domain ke lists/custom-domains.txt,
-# lalu panggil merge-blacklist.sh (SATU bl_isp.cdb efektif).
+# lalu panggil merge-blacklist.sh (SATU trustpositif.cdb efektif).
 # Timer pendamping: cegatan-sync-custom.timer (harian 05:00).
 # Exit 2 = DITAHAN pagar jumlah (bukan error) -> dianggap sukses.
 # Catatan: dashboard memanggil helper "sync-custom" (tanpa .sh) untuk
@@ -29,7 +29,7 @@ StandardError=journal
 # cegatan-sync-domains-isp.service soal CapabilityBoundingSet).
 #   ProtectSystem=strict + ReadWritePaths. Script ini menulis:
 #     /var/lib/cegatan (daftar custom, custom-ips/wildcards, state,
-#     sync-runs), /var/lib/dnsdist (bl_isp.cdb via merge-blacklist.sh
+#     sync-runs), /var/lib/dnsdist (trustpositif.cdb via merge-blacklist.sh
 #     yang dipanggil script ini), /var/log/cegatan (log),
 #     /var/lock/cegatan (flock). Hanya MEMBACA /etc/cegatan
 #     (custom-sources.json) dan /etc/dnsdist/whitelist.lua -- baca

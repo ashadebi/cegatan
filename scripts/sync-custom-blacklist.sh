@@ -50,7 +50,7 @@
 #      hasil parse ditulis juga ke /var/lib/cegatan/custom-ips.txt
 #      (TIDAK masuk CDB — inert untuk dnsdist, bahan RTBH/dashboard).
 #      Lalu panggil merge-blacklist.sh — merge yang membangun SATU
-#      bl_isp.cdb efektif (Kominfo + custom). TIDAK ADA lagi bl_custom.cdb.
+#      trustpositif.cdb efektif (Kominfo + custom). TIDAK ADA lagi bl_custom.cdb.
 #   9. Simpan laporan parsing per run (masuk, domain, IP, prefix, duplikat,
 #      ditolak, karantina, tertahan whitelist).
 #
@@ -688,7 +688,7 @@ fi
 
 # --- Langkah 8: tulis daftar custom aktif + IP/CIDR, lalu panggil merge ---
 # (Model SATU file: script ini TIDAK membangun CDB apa pun. merge-
-# blacklist.sh yang membangun SATU bl_isp.cdb efektif dari
+# blacklist.sh yang membangun SATU trustpositif.cdb efektif dari
 # kominfo-domains.txt + custom-domains.txt. Validasi cdb -q, pagar
 # jumlah CDB, swap atomik + chmod 644 semuanya dikerjakan merge.)
 LIST_NEW="$TMPDIR_WORK/custom-domains.new"
@@ -708,7 +708,7 @@ printf "LAST_TOTAL=%s\nLAST_RUN_WIB='%s'\nLAST_DOMAINS=%s\nLAST_IPS=%s\n" \
     "$N_TOTAL" "$(now_wib)" "$N_DOMAINS" "$N_IPS" > "$COMBINED_STATE.tmp.$$"
 atomic_swap "$COMBINED_STATE.tmp.$$" "$COMBINED_STATE"
 
-# Panggil merge (SATU-SATUNYA penulis bl_isp.cdb). Bila merge gagal atau
+# Panggil merge (SATU-SATUNYA penulis trustpositif.cdb). Bila merge gagal atau
 # ditahan pagar jumlahnya, CDB lama tetap dipakai — laporkan apa adanya.
 log "picu merge: $MERGE_SCRIPT"
 set +e
