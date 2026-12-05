@@ -5,7 +5,7 @@ filtering mandiri untuk ISP: memblokir domain berbahaya/terlarang di
 lapisan DNS, mengekspor prefix blackhole (RTBH) ke router via BGP, dan
 menyediakan dashboard operator untuk semuanya.
 
-Inti layanan — dibangun dari nol, **tanpa memakai kode/binary zet-dns**:
+Inti layanan — dibangun dari nol, **tanpa memakai kode/binary pihak ketiga**:
 
 | Lapisan | Peran |
 |---|---|

@@ -9,11 +9,9 @@ appliance sehari-hari adalah relay host + `merge-blacklist.sh`
 (lihat `README.md` bagian relay) — tapi logika parse-nya **sama persis**
 dengan yang dijelaskan di sini.
 
-> **Jangan tertukar dengan tool zet-dns.** zet-dns memakai binary custom
-> `blcreate` (input daftar domain polos via stdin). Cegatan memakai tool
-> **`cdb` dari paket `tinycdb`** (`/usr/bin/cdb`) dengan format input
-> `+<len>,0:<domain>->`. Keduanya menghasilkan CDB, tapi format input
-> dan tool-nya berbeda — jangan campur.
+> Cegatan memakai tool **`cdb` dari paket `tinycdb`** (`/usr/bin/cdb`)
+> dengan format input `+<len>,0:<domain>->`. Jangan pakai tool CDB lain
+> dengan format input berbeda — hasil dan formatnya tidak sama.
 
 ---
 
@@ -106,7 +104,7 @@ Catatan: angka 10.354.618 adalah hasil sync relay terakhir
 
 Tool yang dipakai adalah **`cdb` dari paket `tinycdb`** (versi 0.81-2
 di Debian; binary `/usr/bin/cdb`). Ini **bukan** `cdb` dari paket lain
-dan **bukan** `blcreate` zet-dns.
+— pastikan paketnya `tinycdb`.
 
 ### 3.1 Format input (`kominfo-cdb-input.txt`)
 
