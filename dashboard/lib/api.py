@@ -618,6 +618,33 @@ def read_sync_status(config):
     return out
 
 
+DIRECT_SYNC_SERVICE = "cegatan-sync-kominfo-manual.service"
+DIRECT_SYNC_UNIT = "/etc/systemd/system/cegatan-sync-kominfo-manual.service"
+DIRECT_LOG_DEFAULT = "/var/log/cegatan/sync-direct-manual.log"
+
+
+def _direct_sync_ready(config):
+    """Prasyarat sync langsung (tanpa relay) yang BISA dicek dashboard:
+    unit service manual ada, dan known_hosts berisi fingerprint slave.
+    Dipakai GET /blacklist (field direct_ready / direct_note) dan
+    POST /blacklist/sync-direct (gagal cepat 503). JANGAN kirim
+    path key ke browser — hanya status + catatan umum.
+
+    CATATAN: slave_ssh_key TIDAK dicek di sini — dashboard jalan sebagai
+    user cegatan dan tidak bisa membaca /root/.ssh (mode 600, root-only),
+    jadi test -f selalu gagal walau key ada. Validasi key adalah tugas
+    script sync-kominfo-axfr.sh (jalan sebagai root di service manual)
+    yang akan die dengan pesan jelas di log bila key tidak ditemukan."""
+    if not os.path.isfile(DIRECT_SYNC_UNIT):
+        return False, "service sync langsung belum terpasang di appliance"
+    known_hosts = (config.get("relay", "known_hosts_file",
+                              "/etc/cegatan/known_hosts") or "").strip() \
+        or "/etc/cegatan/known_hosts"
+    if not os.path.isfile(known_hosts):
+        return False, "known_hosts belum berisi fingerprint slave"
+    return True, "siap — appliance SSH langsung ke slave"
+
+
 MERGE_LOG_DEFAULT = "/var/log/cegatan/merge-manual.log"
 MERGE_TIMEOUT_S = 10
 
@@ -1389,6 +1416,12 @@ class API:
             os.path.join(_lists_dir(self.config), "custom-domains.txt"))
         merge = read_merge_manifest(self.config)
         eff = _read_sinkhole_config(self.config)
+        sync_status = read_sync_status(self.config)
+        # Sync langsung (tanpa relay): siap/tidak + catatan — digabung ke
+        # sync_status agar kartu status sync (yang membaca o.sync_status)
+        # bisa menampilkan tombol kedua. Jangan kirim path key ke browser.
+        sync_status["direct_ready"], sync_status["direct_note"] = \
+            _direct_sync_ready(self.config)
         data = {
             "main": dict(_file_info(main),
                          records=_cdb_count(main),
@@ -1401,7 +1434,7 @@ class API:
             "sinkhole_mode": eff["mode"],
             "sinkhole_ips": ["139.255.196.196", "182.23.79.195"],
             "sync_runs": collectors.sync_runs(self.config, limit=10),
-            "sync_status": read_sync_status(self.config),
+            "sync_status": sync_status,
             # SATU file efektif trustpositif.cdb: rincian per sumber dari
             # merge-manifest.json (lihat read_merge_manifest).
             "merge": merge,
@@ -1519,6 +1552,101 @@ class API:
             "relay_host": relay_host,
             "script": relay_script,
             "log": relay_log,
+        }, None
+
+    def blacklist_sync_direct(self, user, ip):
+        """Sync manual LANGSUNG dari slave Kominfo (tanpa relay host):
+        appliance SSH sendiri ke slave, AXFR, parse, merge lokal.
+        Sama dengan mode SYNC_LOKAL installer (timer cegatan-sync-kominfo
+        tiap 6 jam) tapi dipicu manual on-demand dari dashboard.
+
+        MEKANISME (penting): endpoint ini TIDAK menjalankan script sync
+        langsung sebagai anak dashboard. Dashboard jalan sebagai user
+        cegatan dengan ProtectSystem=strict — anak prosesnya mewarisi
+        mount namespace read-only, sehingga script sync (butuh tulis
+        /var/lib/dnsdist + /var/lock/cegatan + /root/.ssh) GAGAL bila
+        dijalankan langsung, walau via sudo shim (dibuktikan 6 Des
+        2026: "Read-only file system" di /var/lock/cegatan). Sebagai
+        gantinya endpoint memicu service systemd oneshot
+        cegatan-sync-kominfo-manual.service via `systemctl start`
+        (lewat shim /opt/cegatan/bin/systemctl, pola yang sama seperti
+        restart dnsdist): service itu jalan DI LUAR sandbox dashboard
+        (User=root, ReadWritePaths sendiri) dan menjalankan
+        sync-kominfo-axfr.sh --force. JANGAN panggil script sync
+        langsung dari dashboard, dan JANGAN longgarkan ReadWritePaths
+        dashboard ke /var/lib/dnsdist atau /root/.ssh.
+
+        Config [relay]: slave_host (default 10.1.1.34), slave_ssh_key,
+        known_hosts_file (default /etc/cegatan/known_hosts), direct_log
+        (default /var/log/cegatan/sync-direct-manual.log — catatan
+        pemicu manual; log detail sync ada di
+        /var/log/cegatan/sync-kominfo-axfr.log + journal service).
+        Prasyarat gagal -> 503 dengan pesan jelas (bukan crash).
+        slave_ssh_key TIDAK dicek di sini (dashboard sebagai user
+        cegatan tidak bisa membaca /root/.ssh) — validasi key adalah
+        tugas script sync (jalan sebagai root di service manual) yang
+        akan die dengan pesan jelas di log bila key tidak ditemukan.
+        Bila slave_ssh_key kosong: izinkan lanjut (script memakai key
+        default SSH root). Sync penuh butuh menit, jadi respons HTTP
+        (202) tidak menunggu selesai — progres dipantau lewat kartu
+        status sync dan log sync.
+        """
+        self._need_write(user)
+        slave_host = (self.config.get("relay", "slave_host", "10.1.1.34")
+                      or "").strip() or "10.1.1.34"
+        direct_log = (self.config.get("relay", "direct_log",
+                                      DIRECT_LOG_DEFAULT)
+                      or "").strip() or DIRECT_LOG_DEFAULT
+        ready, note = _direct_sync_ready(self.config)
+        if not ready:
+            # L1: jangan bocorkan path key/log ke klien.
+            raise ApiError(503, "sync langsung belum siap — %s "
+                                "(periksa [relay] di cegatan.conf)" % note)
+        try:
+            os.makedirs(os.path.dirname(direct_log) or ".", exist_ok=True)
+            log_fh = open(direct_log, "a", encoding="utf-8")
+        except OSError:
+            # L1: jangan bocorkan path log ke klien.
+            raise ApiError(503, "tidak bisa menulis log sync langsung "
+                                "(periksa [relay] di cegatan.conf)")
+        try:
+            log_fh.write("--- sync langsung manual dipicu %s oleh %s "
+                         "(slave: %s, service: %s) ---\n"
+                         % (auth.now_iso(), user["username"], slave_host,
+                            DIRECT_SYNC_SERVICE))
+            log_fh.flush()
+            # "systemctl" diselesaikan via PATH service (/opt/cegatan/bin
+            # paling depan) ke shim yang memvalidasi perintah lalu sudo.
+            # systemctl start kembali segera (service oneshot jalan di
+            # latar belakang); Popen di sini hanya untuk memicu start.
+            proc = subprocess.Popen(
+                ["systemctl", "start", DIRECT_SYNC_SERVICE],
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh, stderr=subprocess.STDOUT,
+                start_new_session=True, close_fds=True)
+        except OSError as exc:
+            log_fh.close()
+            raise ApiError(503, "gagal memicu sync langsung: %s" % exc)
+        finally:
+            # Anak proses mewarisi fd log; menutup di induk tidak memutus
+            # penulisan log oleh systemctl.
+            try:
+                log_fh.close()
+            except OSError:
+                pass
+        write_audit(self.conn, user["username"], ip, "blacklist.sync-direct",
+                    None, {"slave_host": slave_host, "pid": proc.pid,
+                           "service": DIRECT_SYNC_SERVICE, "log": direct_log})
+        return 202, {
+            "started": True,
+            "mode": "direct",
+            "message": "Sync langsung dari slave Kominfo dimulai di latar "
+                       "belakang; sync penuh butuh beberapa menit. Pantau "
+                       "kartu status sync atau log "
+                       "/var/log/cegatan/sync-kominfo-axfr.log.",
+            "slave_host": slave_host,
+            "service": DIRECT_SYNC_SERVICE,
+            "log": direct_log,
         }, None
 
     # -- Blacklist custom (sumber) -------------------------------------
@@ -2701,6 +2829,8 @@ def dispatch(api, method, segments, query, body, user, token, ip,
             return api.blacklist_status(user, query)
         if segments == ["blacklist", "sync-now"] and method == "POST":
             return api.blacklist_sync_now(user, ip)
+        if segments == ["blacklist", "sync-direct"] and method == "POST":
+            return api.blacklist_sync_direct(user, ip)
 
         if segments == ["blacklist-custom"] and method == "GET":
             return api.sources_list(user)

@@ -233,6 +233,12 @@ appliance_domains_file = /var/lib/cegatan/lists/kominfo-domains.txt
 serial_state_file = /var/lib/cegatan/kominfo-serial
 status_file = /var/lib/cegatan/sync-status.json
 relay_ssh_key = /etc/cegatan/relay_ssh_key
+# known_hosts berisi fingerprint slave + appliance yang terverifikasi
+# (WAJIB ada; script sync die bila file ini tidak ada).
+known_hosts_file = /etc/cegatan/known_hosts
+# Log sync langsung manual (tombol "Sync langsung (tanpa relay)" di
+# dashboard, endpoint POST /blacklist/sync-direct).
+direct_log = /var/log/cegatan/sync-direct-manual.log
 
 # ----------------------------------------------------------------- merge
 # Pagar merge blacklist (merge-blacklist.sh): tolak hasil merge bila

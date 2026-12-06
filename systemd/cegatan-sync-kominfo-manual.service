@@ -1,0 +1,54 @@
+# cegatan-sync-kominfo-manual.service -- sync blacklist LANGSUNG (manual)
+#
+# Sama seperti cegatan-sync-kominfo.service (timer tiap 6 jam) tapi
+# dipicu MANUAL on-demand dari dashboard (tombol "Sync langsung (tanpa
+# relay)", endpoint POST /blacklist/sync-direct) dan menjalankan
+# sync-kominfo-axfr.sh dengan --force (abaikan serial, sync penuh).
+#
+# KENAPA service terpisah (bukan script langsung dari dashboard):
+# dashboard jalan sebagai user cegatan dengan ProtectSystem=strict —
+# anak prosesnya mewarisi mount namespace read-only, sehingga script
+# sync (butuh tulis /var/lib/dnsdist + /var/lock/cegatan + /root/.ssh)
+# GAGAL bila dijalankan langsung dari dashboard, walau via sudo shim.
+# Service ini jalan DI LUAR sandbox dashboard (sebagai unit systemd
+# sendiri, User=root, ReadWritePaths sendiri) sehingga sync bisa
+# menulis semua jalur yang dibutuhkan.
+#
+# JANGAN aktifkan bersamaan dengan relay host: keduanya menulis daftar
+# Kominfo yang sama tanpa lock lintas mesin. Tidak ada timer untuk
+# service ini — hanya dipicu manual via `systemctl start`.
+# Exit 2 = DITAHAN pagar jumlah (bukan error) -> dianggap sukses.
+
+[Unit]
+Description=Cegatan sync blacklist slave Kominfo LANGSUNG (manual, --force)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=1800
+User=root
+ExecStart=/opt/cegatan/scripts/sync-kominfo-axfr.sh --force
+SuccessExitStatus=0 2
+StandardOutput=journal
+StandardError=journal
+# Hardening (H7). Sama seperti cegatan-sync-kominfo.service: script
+# mem-parse zone AXFR ~10 juta record sebagai root.
+#   ProtectSystem=strict + ReadWritePaths. Script ini menulis:
+#     /var/lib/cegatan (zone, daftar, status, serial, sync-runs),
+#     /var/lib/dnsdist (trustpositif.cdb via merge-blacklist.sh),
+#     /var/log/cegatan (log), /var/lock/cegatan (flock),
+#     ~/.ssh (known_hosts saat StrictHostKeyChecking=accept-new
+#     menerima host key baru -- butuh tulis).
+#   TANPA ProtectHome=yes: script SSH sebagai root memakai
+#     ~/.ssh/id_rsa (default) -- ProtectHome=yes membuat direktori home root
+#     tidak bisa diakses dan SSH gagal.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/cegatan /var/lib/dnsdist /var/log/cegatan /var/lock/cegatan /root/.ssh
+PrivateTmp=yes
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

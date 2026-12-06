@@ -469,9 +469,13 @@
   /* Kartu status sync slave Kominfo (GET /blacklist -> sync_status).
      Alert mencolok bila slave tidak terjangkau atau sync terakhir gagal. */
   function syncStatusCard(sync, canSync) {
+    var directNote = sync.direct_ready === false
+      ? ' <strong>Sync langsung belum siap:</strong> ' + A.esc(sync.direct_note || 'prasyarat belum terpenuhi') + '.'
+      : '';
     var btn = canSync
       ? '<div style="margin-top:12px"><button class="btn btn-accent" id="btn-sync-now">Sync sekarang</button> ' +
-        '<span class="muted">Menjalankan script relay di host relay (--force) di latar belakang; sync penuh butuh beberapa menit.</span></div>'
+        '<button class="btn btn-secondary" id="btn-sync-direct">Sync langsung (tanpa relay)</button> ' +
+        '<span class="muted">Sync sekarang menjalankan script relay di host relay (--force) di latar belakang; sync langsung: appliance SSH sendiri ke slave ' + A.esc(sync.slave_host || '10.1.1.34') + ' tanpa host relay. Sync penuh butuh beberapa menit.' + directNote + '</span></div>'
       : '';
     if (sync.available === false) {
       return '<div class="card" style="margin-top:16px"><h2>Status sync slave Kominfo</h2>' +
@@ -655,6 +659,20 @@
                   toast(A.pick(A.asObject(r), ['message'], 'Sync manual dimulai.'), 'ok');
                   setTimeout(function () { renderBlacklist(); }, 10000);
                 }).catch(function (e) { toast(e.message, 'err'); syncBtn.disabled = false; });
+              });
+          });
+        }
+        var syncDirectBtn = document.getElementById('btn-sync-direct');
+        if (syncDirectBtn) {
+          syncDirectBtn.addEventListener('click', function () {
+            confirmDlg({ title: 'Sync langsung (tanpa relay)', body: 'Jalankan sync langsung dari slave Kominfo? Appliance SSH ke ' + A.pick(sync, ['slave_host'], '10.1.1.34') + ' dan AXFR via SSH di slave, lalu merge lokal. Jangan dipakai bersamaan dengan relay host yang aktif — keduanya menulis daftar Kominfo yang sama tanpa lock lintas mesin.', okLabel: 'Ya, sync langsung' })
+              .then(function (ok) {
+                if (!ok) return;
+                syncDirectBtn.disabled = true;
+                A.post('/blacklist/sync-direct', {}).then(function (r) {
+                  toast(A.pick(A.asObject(r), ['message'], 'Sync langsung dimulai.'), 'ok');
+                  setTimeout(function () { renderBlacklist(); }, 10000);
+                }).catch(function (e) { toast(e.message, 'err'); syncDirectBtn.disabled = false; });
               });
           });
         }

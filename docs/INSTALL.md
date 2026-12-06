@@ -313,6 +313,56 @@ dig @127.0.0.1 pornhub.com +short   # harus: lamanlabuh.aduankonten.id.
 > `cegatan-sync-kominfo` di appliance harus NONAKTIF bila relay dipakai
 > (keduanya menulis daftar Kominfo yang sama tanpa lock lintas mesin).
 
+### 4.3 Sync langsung dari appliance (tanpa relay host)
+
+Bila tidak ada host relay, atau relay sedang mati, appliance bisa sync
+langsung ke slave Kominfo — sama seperti mode `SYNC_LOKAL=ya` installer
+(timer `cegatan-sync-kominfo` tiap 6 jam), tapi dipicu manual on-demand
+dari dashboard.
+
+**Cara pakai:** menu **Blacklist** → kartu *Status sync slave Kominfo* →
+tombol **"Sync langsung (tanpa relay)"**. Dialog peringatan akan muncul:
+jangan dipakai bersamaan dengan relay host yang aktif — keduanya menulis
+daftar Kominfo yang sama tanpa lock lintas mesin. Endpoint:
+`POST /blacklist/sync-direct` (202, jalan di latar belakang; sync penuh
+butuh beberapa menit; progres dipantau lewat kartu status sync dan log
+`/var/log/cegatan/sync-direct-manual.log`).
+
+**Prasyarat SSH (sama seperti timer lokal):**
+
+- Appliance bisa SSH ke slave (`ssh root@10.1.1.34` atau alias
+  `kominfo-slave` berhasil). Slave OpenSSH 6.0p1 (Debian 7) hanya
+  mendukung tanda tangan `ssh-rsa` — butuh blok `Host kominfo-slave` di
+  `/root/.ssh/config` appliance (lihat §4.1).
+- `/etc/cegatan/known_hosts` berisi fingerprint slave yang terverifikasi
+  (`StrictHostKeyChecking=yes`, jangan kembalikan ke `accept-new`).
+- Appliance bisa SSH ke dirinya sendiri (`ssh root@<IP-MANAJEMEN> true`)
+  — langkah merge script melakukan `scp` + `ssh` ke host appliance
+  sendiri. Bila gagal, sync akan gagal di langkah merge SETELAH AXFR +
+  parse selesai (CDB lama tetap aman, tapi membingungkan).
+- Bila tombol menampilkan "Sync langsung belum siap", periksa catatan
+  di bawah tombol (shim belum terpasang / known_hosts kosong / key
+  tidak ditemukan).
+
+**Cara kerja (keamanan):** dashboard jalan sebagai user `cegatan`
+(`ProtectSystem=strict`, `ProtectHome=yes`). Endpoint TIDAK menjalankan
+script sync langsung sebagai anak dashboard — anak proses dashboard
+mewarisi mount namespace read-only, sehingga script sync (butuh tulis
+`/var/lib/dnsdist` + `/var/lock/cegatan` + `/root/.ssh`) GAGAL walau
+via sudo shim (dibuktikan 6 Des 2026: `Read-only file system` di
+`/var/lock/cegatan`). Sebagai gantinya endpoint memicu service systemd
+oneshot `cegatan-sync-kominfo-manual.service` via `systemctl start`
+(lewat shim `/opt/cegatan/bin/systemctl`, pola yang sama seperti restart
+dnsdist): service itu jalan DI LUAR sandbox dashboard (`User=root`,
+`ReadWritePaths` sendiri) dan menjalankan `sync-kominfo-axfr.sh
+--force`. Sudoers hanya mengizinkan `systemctl start
+cegatan-sync-kominfo-manual.service`
+(`/etc/sudoers.d/cegatan-dashboard`). Log detail sync ada di
+`/var/log/cegatan/sync-kominfo-axfr.log` + journal service
+(`journalctl -u cegatan-sync-kominfo-manual.service`); log
+`/var/log/cegatan/sync-direct-manual.log` hanya mencatat siapa memicu
+sync manual dan kapan.
+
 ---
 
 ## 5. Linux selain Debian — bisakah?

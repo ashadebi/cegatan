@@ -299,15 +299,14 @@ case "$APPLIANCE_TARGET" in *@) ;; *) validate_ssh_target "$APPLIANCE_TARGET" "a
 # kembalikan ke accept-new). File wajib ada: gagal tertutup dengan pesan
 # jelas bila belum diisi, supaya MITM koneksi pertama tidak mungkin.
 [ -f "$KNOWN_HOSTS" ] || die "[relay] known_hosts tidak ada: $KNOWN_HOSTS — isi dulu dengan fingerprint host slave/appliance yang terverifikasi (mis. ssh-keyscan + cocokkan dengan operator), atau arahkan [relay] known_hosts_file ke berkas known_hosts yang sudah terverifikasi"
-# (5 Des 2026) Slave OpenSSH 6.0p1 hanya dukung tanda tangan ssh-rsa
-# (SHA-1); client modern menonaktifkannya secara default, jadi SSH ke
-# slave WAJIB +ssh-rsa (terbukti: tanpa opsi ini "no mutual signature
-# algorithm"). Opsi ini HANYA untuk koneksi slave — koneksi appliance
-# (self-SSH, Debian 12) tidak membutuhkannya.
-SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=30 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS" -o PubkeyAcceptedKeyTypes=+ssh-rsa)
+# (6 Des 2026) ServerAliveInterval: transfer zone 1,7 GB via scp butuh
+# ~11 menit; tanpa keepalive, koneksi panjang rawan diputus NAT/firewall
+# di tengah jalan ("Broken pipe", dibuktikan 6 Des 07:41). Keepalive
+# tiap 30 detik menjaga koneksi tetap hidup selama transfer.
+SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=30 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS" -o PubkeyAcceptedKeyTypes=+ssh-rsa -o ServerAliveInterval=30 -o ServerAliveCountMax=10)
 [ -n "$SLAVE_SSH_KEY" ] && SSH_OPTS+=(-i "$SLAVE_SSH_KEY")
 [ -n "$SLAVE_SSH_PORT" ] && SSH_OPTS+=(-p "$SLAVE_SSH_PORT")
-SCP_OPTS=(-O -o BatchMode=yes -o ConnectTimeout=30 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS" -o PubkeyAcceptedKeyTypes=+ssh-rsa)
+SCP_OPTS=(-O -o BatchMode=yes -o ConnectTimeout=30 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS" -o PubkeyAcceptedKeyTypes=+ssh-rsa -o ServerAliveInterval=30 -o ServerAliveCountMax=10)
 [ -n "$SLAVE_SSH_KEY" ] && SCP_OPTS+=(-i "$SLAVE_SSH_KEY")
 [ -n "$SLAVE_SSH_PORT" ] && SCP_OPTS+=(-P "$SLAVE_SSH_PORT")
 # (5 Des 2026) BUG DIPERBAIKI: appliance_ssh_port TIDAK PERNAH dibaca

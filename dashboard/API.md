@@ -235,6 +235,46 @@ bukan untuk selesai) + `StrictHostKeyChecking=yes`.
   "script": "…", "log": "…"}`. Aksi dicatat di audit log
   (`blacklist.sync-now`).
 
+**POST `/api/v1/blacklist/sync-direct`** — sync manual LANGSUNG (tanpa
+relay host): appliance SSH sendiri ke slave Kominfo (`[relay]`:
+`slave_host` default `10.1.1.34`, `slave_ssh_key`,
+`known_hosts_file` default `/etc/cegatan/known_hosts`), AXFR, parse,
+merge lokal. Sama dengan mode `SYNC_LOKAL` installer (timer
+`cegatan-sync-kominfo` tiap 6 jam) tapi dipicu manual on-demand.
+Endpoint TIDAK menjalankan script sync langsung sebagai anak
+dashboard — anak proses dashboard mewarisi mount namespace read-only
+(`ProtectSystem=strict`), sehingga script sync (butuh tulis
+`/var/lib/dnsdist` + `/var/lock/cegatan` + `/root/.ssh`) GAGAL walau
+via sudo shim (dibuktikan 6 Des 2026: `Read-only file system` di
+`/var/lock/cegatan`). Sebagai gantinya endpoint memicu service systemd
+oneshot `cegatan-sync-kominfo-manual.service` via `systemctl start`
+(lewat shim `/opt/cegatan/bin/systemctl`, pola yang sama seperti
+restart dnsdist): service itu jalan DI LUAR sandbox dashboard
+(`User=root`, `ReadWritePaths` sendiri) dan menjalankan
+`sync-kominfo-axfr.sh --force`. Log detail sync ada di
+`/var/log/cegatan/sync-kominfo-axfr.log` + journal service; log
+`[relay] direct_log` (default
+`/var/log/cegatan/sync-direct-manual.log`) hanya mencatat pemicu
+manual. Respons HTTP **tidak menunggu sync selesai** (sync penuh
+butuh menit) — progres dipantau lewat `sync_status` di atas dan log
+sync.
+
+- Prasyarat gagal → **503** dengan pesan jelas: shim belum terpasang
+  atau `known_hosts` belum berisi fingerprint slave. `slave_ssh_key`
+  TIDAK dicek di API — dashboard jalan sebagai user `cegatan` dan
+  tidak bisa membaca `/root/.ssh` (mode 600, root-only), jadi validasi
+  key adalah tugas script sync (jalan sebagai root via sudo shim) yang
+  akan `die` dengan pesan jelas di log bila key tidak ditemukan. Bila
+  `slave_ssh_key` kosong: diizinkan lanjut (script memakai key default
+  SSH root). `GET /blacklist` membawa `sync_status.direct_ready` +
+  `direct_note` untuk menampilkan kesiapan di kartu status sync —
+  JANGAN kirim path key ke browser.
+- Sukses → **202** `{"started": true, "mode": "direct", "message":
+  "…", "slave_host": "…", "log": "…"}`. Aksi dicatat di audit log
+  (`blacklist.sync-direct`).
+- **Jangan dipakai bersamaan dengan relay host yang aktif** — keduanya
+  menulis daftar Kominfo yang sama tanpa lock lintas mesin.
+
 #### Cara uji (sandbox)
 
 ```bash

@@ -477,7 +477,8 @@ ok "dashboard ter-deploy"
 # --------------------------------------------------------- deploy systemd
 msg "== Deploy unit systemd =="
 for u in cegatan-dashboard.service cegatan-sync-kominfo.service \
-         cegatan-sync-kominfo.timer cegatan-sync-domains-isp.service \
+         cegatan-sync-kominfo.timer cegatan-sync-kominfo-manual.service \
+         cegatan-sync-domains-isp.service \
          cegatan-sync-domains-isp.timer cegatan-rtbh-merge.service \
          cegatan-rtbh-merge.timer cegatan-sync-custom.service \
          cegatan-sync-custom.timer; do
@@ -816,15 +817,21 @@ exit 1
 EOF
 cat > /opt/cegatan/bin/systemctl <<EOF
 #!/bin/sh
-# Shim cegatan: hanya restart dnsdist.
+# Shim cegatan: hanya restart dnsdist + start sync manual.
 # CATATAN (ditemukan 5 Des 2026): "reload dnsdist" SENGAJA TIDAK
 # diizinkan -- dnsdist 1.7.3 dengan --supervised MATI bila menerima
 # SIGHUP (proses "killed, signal=HUP", DNS mati; dibuktikan dengan
 # config lama maupun baru). Reload dilakukan sebagai restart singkat
 # (~2 dtk, dapat diterima di mesin testing) lewat helper
 # scripts/reload-dnsdist. JANGAN izinkan "reload" di sini.
+# "start cegatan-sync-kominfo-manual.service" diizinkan untuk tombol
+# "Sync langsung (tanpa relay)" di dashboard: service itu jalan di
+# luar sandbox dashboard (User=root, ReadWritePaths sendiri) sehingga
+# script sync bisa menulis /var/lib/dnsdist + /var/lock/cegatan +
+# /root/.ssh — yang TIDAK BISA bila script dijalankan langsung sebagai
+# anak dashboard (mount namespace read-only, dibuktikan 6 Des 2026).
 case " \$* " in
-  *" restart dnsdist "*)
+  *" restart dnsdist "*|*" start cegatan-sync-kominfo-manual.service "*)
     exec $SUDO_BIN $SYSTEMCTL_BIN "\$@"
     ;;
 esac
@@ -835,7 +842,7 @@ chmod 755 /opt/cegatan/bin/birdc /opt/cegatan/bin/unbound-control /opt/cegatan/b
 cat > /etc/sudoers.d/cegatan-dashboard <<EOF
 # Cegatan: izinkan user dashboard menjalankan perintah tertentu sebagai root.
 # Dibuat install.sh. JANGAN tambah perintah tanpa meninjau shim di /opt/cegatan/bin.
-cegatan ALL=(root) NOPASSWD: $BIRDC_BIN show protocols, $BIRDC_BIN show route table rtbh4 count, $BIRDC_BIN configure, $UNBOUNDCTL_BIN stats, $UNBOUNDCTL_BIN stats_noreset, $SYSTEMCTL_BIN restart dnsdist
+cegatan ALL=(root) NOPASSWD: $BIRDC_BIN show protocols, $BIRDC_BIN show route table rtbh4 count, $BIRDC_BIN configure, $UNBOUNDCTL_BIN stats, $UNBOUNDCTL_BIN stats_noreset, $SYSTEMCTL_BIN restart dnsdist, $SYSTEMCTL_BIN start cegatan-sync-kominfo-manual.service
 EOF
 chmod 440 /etc/sudoers.d/cegatan-dashboard
 visudo -cf /etc/sudoers.d/cegatan-dashboard >/dev/null \
