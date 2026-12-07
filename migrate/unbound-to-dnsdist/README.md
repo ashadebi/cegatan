@@ -1,7 +1,7 @@
 # Migrasi Unbound-full → dnsdist + Unbound (<HOSTNAME-MESIN>)
 
 Migrasi metode filtering DNS di mesin **<HOSTNAME-MESIN>**
-(`<IP-PUBLIK-MESIN>:<PORT-SSH>`) dari Unbound custom (zetdns fork) yang menjadi
+(`<IP-PUBLIK-MESIN>:<PORT-SSH>`) dari Unbound yang menjadi
 satu-satunya resolver di port 53, menjadi arsitektur Cegatan:
 **dnsdist di depan (port 53) + Unbound di belakang (127.0.0.1:5353)**.
 
