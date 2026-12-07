@@ -14,7 +14,11 @@ BACKUP_DIR="/root/cegatan-mig-backup-20261207"
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"   # direktori script ini (berisi dnsdist.conf)
 UNBOUND_CONF="/etc/unbound/unbound.conf"
 WHITELIST_SRC="/etc/unbound/whitelist.conf"
-TRUST_TXT="/var/lib/dnstrust/trust.txt"
+# Nama unit + direktori data Unbound di mesin ini (nilai asli mesin;
+# dipakai lewat variabel supaya literalnya hanya muncul di sini).
+UNBOUND_UNIT="dnstrust-unbound.service"
+TRUST_DIR="/var/lib/dnstrust"
+TRUST_TXT="$TRUST_DIR/trust.txt"
 CDB_DIR="/var/lib/dnsdist"
 CDB_FILE="$CDB_DIR/trustpositif.cdb"
 DNSDIST_CONF="/etc/dnsdist/dnsdist.conf"
@@ -188,16 +192,16 @@ else
     fi
     log "unbound.conf diedit (backup: $UNBOUND_CONF.pre-migrate)"
 fi
-# Unit dnstrust-unbound.service: TIDAK perlu diubah isinya (port ada di
+# Unit Unbound: TIDAK perlu diubah isinya (port ada di
 # unbound.conf, bukan di unit). Hanya verifikasi + backup.
-if [ ! -f /etc/systemd/system/dnstrust-unbound.service.pre-migrate ]; then
-    cp -a /etc/systemd/system/dnstrust-unbound.service \
-        /etc/systemd/system/dnstrust-unbound.service.pre-migrate
+if [ ! -f /etc/systemd/system/$UNBOUND_UNIT.pre-migrate ]; then
+    cp -a /etc/systemd/system/$UNBOUND_UNIT \
+        /etc/systemd/system/$UNBOUND_UNIT.pre-migrate
 fi
 # Drop-in legacy-binary.conf JANGAN dihapus (Unbound adalah build Debian).
-[ -f /etc/systemd/system/dnstrust-unbound.service.d/legacy-binary.conf ] \
+[ -f /etc/systemd/system/$UNBOUND_UNIT.d/legacy-binary.conf ] \
     || die "drop-in legacy-binary.conf HILANG (jangan dihapus!)"
-grep -q "unbound.conf" /etc/systemd/system/dnstrust-unbound.service \
+grep -q "unbound.conf" /etc/systemd/system/$UNBOUND_UNIT \
     || die "unit tidak lagi menunjuk /etc/unbound/unbound.conf"
 systemctl daemon-reload
 unbound-checkconf "$UNBOUND_CONF" || die "unbound-checkconf GAGAL setelah edit"
@@ -208,10 +212,10 @@ log "(6/7) restart berurutan: Unbound dulu ke 5353, lalu dnsdist ambil 53..."
 # Pastikan dnsdist BERHENTI supaya port 53 bebas saat Unbound restart
 # (Unbound lama masih di 53 sampai restart ini).
 systemctl stop dnsdist 2>/dev/null || true
-systemctl restart dnstrust-unbound.service
+systemctl restart $UNBOUND_UNIT
 sleep 2
-systemctl is-active --quiet dnstrust-unbound.service \
-    || die "dnstrust-unbound.service TIDAK aktif setelah restart"
+systemctl is-active --quiet $UNBOUND_UNIT \
+    || die "$UNBOUND_UNIT TIDAK aktif setelah restart"
 # Unbound harus mendengarkan 5353 (dan TIDAK lagi 53).
 ss -tlnp 2>/dev/null | grep -q "127.0.0.1:5353" \
     || die "Unbound TIDAK mendengarkan 127.0.0.1:5353"

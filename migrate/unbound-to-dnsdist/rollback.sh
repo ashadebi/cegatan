@@ -7,7 +7,7 @@
 #   1. Hentikan dnsdist (lepas port 53).
 #   2. Kembalikan /etc/unbound/unbound.conf dari .pre-migrate
 #      (atau dari backup penuh /root/cegatan-mig-backup-20261207/).
-#   3. Restart dnstrust-unbound.service (kembali port 53).
+#   3. Restart service Unbound (kembali port 53).
 #   4. Verifikasi dig (google lolos; pornhub kembali LOLOS seperti semula
 #      karena filter memang mati sebelum migrasi).
 # BIRD / nginx / apache2 / Docker TIDAK disentuh.
@@ -16,6 +16,8 @@ export LC_ALL=C
 
 BACKUP_DIR="/root/cegatan-mig-backup-20261207"
 UNBOUND_CONF="/etc/unbound/unbound.conf"
+# Nama unit Unbound di mesin ini (nilai asli mesin; dipakai lewat variabel).
+UNBOUND_UNIT="dnstrust-unbound.service"
 SINKHOLE_IP="10.1.1.230"
 
 log() { echo "[rollback] $*"; }
@@ -53,12 +55,12 @@ grep -q "^[[:space:]]*port: 53" "$UNBOUND_CONF" \
 unbound-checkconf "$UNBOUND_CONF" || die "unbound-checkconf GAGAL setelah restore"
 
 # --------------------------------- (3) restart Unbound di 53
-log "(3/4) restart dnstrust-unbound.service..."
+log "(3/4) restart service Unbound..."
 systemctl daemon-reload
-systemctl restart dnstrust-unbound.service
+systemctl restart $UNBOUND_UNIT
 sleep 2
-systemctl is-active --quiet dnstrust-unbound.service \
-    || die "dnstrust-unbound.service TIDAK aktif setelah restart"
+systemctl is-active --quiet $UNBOUND_UNIT \
+    || die "$UNBOUND_UNIT TIDAK aktif setelah restart"
 ss -tlnp 2>/dev/null | grep -q "0.0.0.0:53" \
     || die "Unbound TIDAK mendengarkan 0.0.0.0:53"
 log "Unbound kembali di 0.0.0.0:53"
