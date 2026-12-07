@@ -16,8 +16,9 @@ export LC_ALL=C
 
 BACKUP_DIR="/root/cegatan-mig-backup-20261207"
 UNBOUND_CONF="/etc/unbound/unbound.conf"
-# Nama unit Unbound di mesin ini (nilai asli mesin; dipakai lewat variabel).
-UNBOUND_UNIT="dnstrust-unbound.service"
+# Default umum (repo): unit Unbound standar.
+# Mesin custom: UNBOUND_UNIT=<unit-custom> bash rollback.sh
+UNBOUND_UNIT="${UNBOUND_UNIT:-unbound.service}"
 SINKHOLE_IP="10.1.1.230"
 
 log() { echo "[rollback] $*"; }

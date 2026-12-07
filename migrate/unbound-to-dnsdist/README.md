@@ -33,6 +33,14 @@ sudah selesai dilewati (dicek dari kondisi live). Setiap file yang
 ditimpanya di-backup dulu ke `<file>.pre-migrate` (dan backup penuh
 tetap ada di `/root/cegatan-mig-backup-20261207/`).
 
+**Default repo:** unit Unbound standar (`unbound.service`) dan sumber
+CDB `/var/lib/cegatan/trust.txt`. Mesin yang memakai unit/path custom
+cukup menimpa lewat environment:
+
+```bash
+UNBOUND_UNIT=<unit-custom> TRUST_TXT=<path-trust.txt-custom> bash /root/unbound-to-dnsdist/migrate.sh
+```
+
 Urutan restart (penting): Unbound dipindah dulu ke 5353 dan
 diverifikasi, BARU dnsdist mengambil port 53. Jadi tidak ada momen
 port 53 kosong maupun berebut.

@@ -14,11 +14,12 @@ BACKUP_DIR="/root/cegatan-mig-backup-20261207"
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"   # direktori script ini (berisi dnsdist.conf)
 UNBOUND_CONF="/etc/unbound/unbound.conf"
 WHITELIST_SRC="/etc/unbound/whitelist.conf"
-# Nama unit + direktori data Unbound di mesin ini (nilai asli mesin;
-# dipakai lewat variabel supaya literalnya hanya muncul di sini).
-UNBOUND_UNIT="dnstrust-unbound.service"
-TRUST_DIR="/var/lib/dnstrust"
-TRUST_TXT="$TRUST_DIR/trust.txt"
+# Default umum (repo): unit Unbound standar + sumber CDB generik.
+# Mesin yang memakai unit/path custom (mis. unit hasil patch) cukup
+# menimpa lewat environment, mis:
+#   UNBOUND_UNIT=<unit-custom> TRUST_TXT=<path-trust.txt-custom> bash migrate.sh
+UNBOUND_UNIT="${UNBOUND_UNIT:-unbound.service}"
+TRUST_TXT="${TRUST_TXT:-/var/lib/cegatan/trust.txt}"
 CDB_DIR="/var/lib/dnsdist"
 CDB_FILE="$CDB_DIR/trustpositif.cdb"
 DNSDIST_CONF="/etc/dnsdist/dnsdist.conf"
@@ -198,9 +199,11 @@ if [ ! -f /etc/systemd/system/$UNBOUND_UNIT.pre-migrate ]; then
     cp -a /etc/systemd/system/$UNBOUND_UNIT \
         /etc/systemd/system/$UNBOUND_UNIT.pre-migrate
 fi
-# Drop-in legacy-binary.conf JANGAN dihapus (Unbound adalah build Debian).
+# Bila ada drop-in legacy-binary.conf (mesin custom yang unit dasarnya
+# menunjuk path biner yang salah), jangan dihapus — ia yang memperbaiki
+# path biner. Di mesin standar drop-in ini tidak ada, itu normal.
 [ -f /etc/systemd/system/$UNBOUND_UNIT.d/legacy-binary.conf ] \
-    || die "drop-in legacy-binary.conf HILANG (jangan dihapus!)"
+    || log "catatan: tidak ada drop-in legacy-binary.conf (normal di mesin standar)"
 grep -q "unbound.conf" /etc/systemd/system/$UNBOUND_UNIT \
     || die "unit tidak lagi menunjuk /etc/unbound/unbound.conf"
 systemctl daemon-reload
