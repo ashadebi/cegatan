@@ -1,0 +1,44 @@
+# cegatan-rtbh-merge.service -- gabung tiga lapis RTBH -> kominfo_blackhole.conf
+#
+# Menjalankan rtbh-merge.sh: baca rtbh-sources/kominfo.conf +
+# domains-isp.conf + custom.conf, dedup, validasi, tulis berkas
+# gabungan /etc/bird/kominfo_blackhole.conf, lalu "birdc configure".
+# Dijalankan timer tiap 6 jam DAN otomatis setelah sync-domains-isp
+# (After di sini + Wants di cegatan-sync-domains-isp.service).
+# Exit 2 = DITAHAN pagar jumlah (bukan error) -> dianggap sukses.
+
+[Unit]
+Description=Cegatan gabung lapis RTBH + reload BIRD2
+After=network-online.target cegatan-sync-domains-isp.service bird.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=1800
+User=root
+ExecStart=/opt/cegatan/scripts/rtbh-merge.sh
+SuccessExitStatus=0 2
+StandardOutput=journal
+StandardError=journal
+# Hardening (H7). Service ini menjalankan "birdc configure" sebagai
+# root -- karena itu User= tetap root untuk sekarang; pemisahan ke
+# service kecil berhak-istimewa butuh desain lanjutan (lihat README).
+#   ProtectSystem=strict + ReadWritePaths. Script ini menulis:
+#     /etc/bird (kominfo_blackhole.conf + backup), /var/lib/cegatan
+#     (sync-runs, temp), /var/log/cegatan (log),
+#     /var/lock/cegatan (flock). "birdc" bicara ke daemon lewat
+#     socket Unix /run/bird/bird.ctl -- connect tetap jalan di bawah
+#     /run read-only.
+#   CapabilityBoundingSet: lihat catatan di
+#     cegatan-sync-domains-isp.service (set kosong memecahkan tulis
+#     root ke direktori milik cegatan).
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/cegatan /var/log/cegatan /var/lock/cegatan /etc/bird
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

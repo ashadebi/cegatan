@@ -1,0 +1,58 @@
+# cegatan-relay-kominfo.service -- relay host -> slave Kominfo
+#
+# *** UNIT INI DIPASANG DI HOST RELAY (oleh install-relay.sh), BUKAN DI APPLIANCE. ***
+# Jangan enable unit ini di appliance: di appliance tidak ada akses
+# slave dan tidak ada gunanya.
+#
+# Alur per jalan (timer tiap 30 menit) — SEMUA dilakukan sync-kominfo-axfr.sh:
+#   1. Cek serial SOA zona trustpositifkominfo di slave; bila tidak
+#      berubah (dan bukan --force), berhenti di sini (tidak ada AXFR).
+#   2. SSH ke slave Kominfo, AXFR zone trustpositifkominfo DI slave,
+#      bawa file zona ke host relay, parse -> daftar kominfo-domains.txt.
+#      Kenapa lewat host relay: appliance/VM TIDAK ada di allow-transfer
+#      zone slave, jadi AXFR langsung dari appliance DITOLAK slave.
+#   3. scp daftar -> appliance:/var/lib/cegatan/lists/kominfo-domains.txt,
+#      lalu ssh appliance: jalankan /opt/cegatan/scripts/merge-blacklist.sh
+#      (SATU trustpositif.cdb efektif, gabung Kominfo + custom).
+#   4. Tulis + dorong sync-status.json ke appliance (dibaca dashboard).
+#
+# Unit ini TIDAK mendorong CDB langsung (tidak ada fallback dorong CDB):
+# satu-satunya penulis trustpositif.cdb adalah merge-blacklist.sh DI appliance.
+# Bila merge gagal/ditahan, CDB lama tetap dipakai (DNS tidak mati).
+#
+# Unit ini TIDAK punya token @...@ lagi (semua parameter dibaca script
+# dari /etc/cegatan/cegatan.conf bagian [relay]).
+#
+# Exit 2 = DITAHAN pagar jumlah (bukan error) -> dianggap sukses.
+# Saat ditahan, daftar TIDAK diperbarui dan TIDAK didorong -- aman.
+# Timer pendamping: cegatan-relay-kominfo.timer (tiap 30 menit).
+
+[Unit]
+Description=Cegatan relay Kominfo: AXFR slave -> push daftar ke appliance (HOST RELAY)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=3600
+User=root
+ExecStart=/opt/cegatan/scripts/sync-kominfo-axfr.sh
+SuccessExitStatus=0 2
+StandardOutput=journal
+StandardError=journal
+# Hardening (H7) -- sama seperti cegatan-sync-kominfo.service, tapi
+# unit ini jalan DI HOST RELAY. Perbedaan: merge TIDAK jalan lokal di sini
+# (merge dipicu DI appliance via SSH), jadi /var/lib/dnsdist TIDAK
+# perlu ditulis. Yang ditulis: /var/lib/cegatan (zone, daftar,
+# status, serial, sync-runs), /var/log/cegatan (log),
+# /var/lock/cegatan (flock), ~/.ssh (known_hosts + key SSH).
+# TANPA ProtectHome=yes (SSH root memakai ~/.ssh).
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/cegatan /var/log/cegatan /var/lock/cegatan /root/.ssh
+PrivateTmp=yes
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

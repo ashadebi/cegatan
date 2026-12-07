@@ -1,0 +1,1338 @@
+#!/usr/bin/env python3
+"""dnstap-collector.py — Collector log per query Cegatan via dnstap (FrameStream).
+
+Membaca log tiap query/response dari dnsdist lewat socket Unix, mengagregasi,
+dan menulis snapshot JSON untuk dashboard (menu Live Monitor / Statistik DNS).
+
+Arsitektur (sesuai konvensi dnstap — DIVERIFIKASI dari dokumentasi dnstap
+dan dnstap-receiver: DNS server bertindak sebagai CLIENT, collector
+sebagai SERVER/listener):
+  * Collector ini adalah server FrameStream: bind + listen pada socket
+    Unix (--socket), lalu accept koneksi dari dnsdist.
+  * dnsdist adalah client: ia connect ke socket ini (newFrameStreamUnixLogger)
+    dan mengirim handshake FrameStream: dnsdist mengirim READY -> collector
+    membalas ACCEPT -> dnsdist mengirim START -> data frame (pesan protobuf
+    dnstap) mengalir.
+  * Socket diberi pemilik _dnsdist + mode 0770 agar hanya dnsdist (dan root)
+    yang bisa connect — stream query DNS adalah data sensitif.
+  * Bila koneksi putus / dnsdist restart, collector kembali menunggu
+    koneksi baru (accept) tanpa crash; snapshot tetap ditulis berkala
+    walau sedang tidak ada koneksi, agar file tidak basi.
+
+Hanya Python stdlib (jalan dengan python3 sistem Debian 12). Decoder protobuf
+dan parser DNS wire format ditulis sendiri (minimal, cukup untuk dnstap).
+
+Agregasi:
+  * Hanya CLIENT_QUERY (type 5) yang diproses — satu per query, ada untuk
+    SEMUA query termasuk yang terblokir. CLIENT_RESPONSE (type 6)
+    diabaikan (dan query terblokir tidak pernah menghasilkan
+    CLIENT_RESPONSE, karena jawaban spoof tidak melewati response action).
+  * Blokir dideteksi via lookup CDB trustpositif (suffix match, cache) —
+    bukan dari jawaban, karena CLIENT_QUERY tidak membawa jawaban.
+  * Output JSON ditulis atomik (file .tmp + os.replace) tiap --interval detik
+    dan saat SIGTERM/SIGINT.
+
+Skema output (dipakai dashboard api.py live() — JANGAN diubah):
+  {"ok": true, "updated_at": "<ISO WIB>", "window_minutes": 60,
+   "total_queries": N, "blocked_queries": N,
+   "top_blocked_domains": [{"domain": ..., "count": N}],
+   "top_clients": [{"client": ..., "count": N}],
+   "top_domains": [{"domain": ..., "count": N}],
+   "last_blocked": [{"domain": ..., "client": ..., "time": "<ISO WIB>"}]}
+
+Self-test:  python3 scripts/dnstap-collector.py --self-test
+"""
+
+import argparse
+import json
+import os
+import signal
+import socket
+import struct
+import sys
+import time
+from collections import Counter, deque
+from datetime import datetime, timedelta, timezone
+
+# ---------------------------------------------------------------- konstanta
+WIB = timezone(timedelta(hours=7))
+CONTENT_TYPE = "protobuf:dnstap.Dnstap"
+
+# FrameStream (fstrm) — format KONTROL vs DATA BERBEDA (diverifikasi dari
+# fstrm_capture + dokumen Unbound; implementasi awal yang menyamakan
+# keduanya SALAH dan menyebabkan "field number 0 tidak sah"):
+#   * DATA frame: 4 byte big-endian panjang N + N byte payload protobuf.
+#   * CONTROL frame: 4 byte NOL (indikator kontrol) + 4 byte big-endian
+#     panjang N (panjang ISI kontrol) + N byte isi kontrol.
+#     Isi kontrol: 4 byte tipe kontrol + field TLV (tipe 4 byte +
+#     panjang 4 byte + nilai). Field yang dipakai: CONTENT_TYPE (tipe 1).
+#   * Tipe kontrol (fstrm): ACCEPT=1, START=2, STOP=3, READY=4, FINISH=5.
+#     (BUKAN READY=1 seperti asumsi awal — READY dari dnsdist bernilai 4.)
+#   * Jadi pembeda frame: 4 byte pertama == 0 -> kontrol; selain itu ->
+#     panjang data frame. Data frame dnstap tidak pernah kosong, jadi
+#     panjang 0 tidak ambigu dengan indikator kontrol.
+CTRL_INDICATOR = b"\x00\x00\x00\x00"
+CTRL_ACCEPT = 1
+CTRL_START = 2
+CTRL_STOP = 3
+CTRL_READY = 4
+CTRL_FINISH = 5
+CTRL_FIELD_CONTENT_TYPE = 1
+
+# Batas ukuran satu frame (lindungi dari length korup yang menghabiskan RAM).
+MAX_FRAME = 16 * 1024 * 1024
+
+# Batas entri unik per Counter dalam satu bucket menit (lindungi memori).
+MAX_UNIQUE_PER_BUCKET = 5000
+
+# Tipe pesan dnstap (enum Dnstap.Type / Message.Type).
+# Diproses HANYA CLIENT_QUERY (type 5) — alasannya (diverifikasi):
+# DnstapLogAction hanya mengirim CLIENT_QUERY; DnstapLogResponseAction
+# hanya mengirim CLIENT_RESPONSE untuk jawaban dari Unbound, TIDAK untuk
+# jawaban spoof (blokir) — jadi CLIENT_RESPONSE tidak pernah ada untuk
+# query terblokir. Karena itu hitung dari CLIENT_QUERY (satu per query,
+# ada untuk SEMUA query) dan tentukan blokir via lookup CDB (CdbBlocklist),
+# bukan dari jawaban. CLIENT_RESPONSE (type 6) diabaikan agar tidak
+# dobel hitung.
+TYPE_CLIENT_QUERY = 5
+TYPE_CLIENT_RESPONSE = 6
+
+DEFAULT_SINKHOLE = ("cname", "lamanlabuh.aduankonten.id")
+
+
+# ---------------------------------------------------------------- util umum
+def log(msg):
+    """Satu baris log ke stdout (masuk journal). Jangan panggil per query."""
+    now = datetime.now(WIB).strftime("%Y-%m-%d %H:%M:%S WIB")
+    print("[%s] %s" % (now, msg), flush=True)
+
+
+def now_iso():
+    """Waktu sekarang format ISO 8601 WIB, mis. 2026-12-06T00:30:00+07:00."""
+    return datetime.now(WIB).isoformat(timespec="seconds")
+
+
+# ---------------------------------------------------------------- protobuf
+# Decoder minimal: hanya wire type 0 (varint) dan 2 (length-delimited) yang
+# dipakai dnstap; wire type 1 (64-bit) dan 5 (32-bit) dilewati dengan benar.
+# Wire type 3/4 (group, sudah deprecated) ditolak — dnstap tidak memakainya.
+def read_varint(buf, pos):
+    """Baca satu varint dari buf mulai pos. Kembalikan (nilai, pos_baru)."""
+    result = 0
+    shift = 0
+    while True:
+        if pos >= len(buf):
+            raise ValueError("varint terpotong")
+        byte = buf[pos]
+        pos += 1
+        result |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return result, pos
+        shift += 7
+        if shift >= 70:
+            raise ValueError("varint terlalu panjang")
+
+
+def parse_protobuf_fields(buf):
+    """Parse pesan protobuf jadi list (field_no, wire_type, nilai).
+
+    Nilai: int untuk wire 0, bytes untuk wire 1/2/5.
+    """
+    fields = []
+    pos = 0
+    total = len(buf)
+    while pos < total:
+        tag, pos = read_varint(buf, pos)
+        num = tag >> 3
+        wire = tag & 0x07
+        if num == 0:
+            raise ValueError("field number 0 tidak sah")
+        if wire == 0:
+            val, pos = read_varint(buf, pos)
+            fields.append((num, wire, val))
+        elif wire == 2:
+            ln, pos = read_varint(buf, pos)
+            if ln < 0 or pos + ln > total:
+                raise ValueError("length-delimited melampaui buffer")
+            fields.append((num, wire, bytes(buf[pos:pos + ln])))
+            pos += ln
+        elif wire == 1:  # fixed64
+            if pos + 8 > total:
+                raise ValueError("fixed64 terpotong")
+            fields.append((num, wire, bytes(buf[pos:pos + 8])))
+            pos += 8
+        elif wire == 5:  # fixed32
+            if pos + 4 > total:
+                raise ValueError("fixed32 terpotong")
+            fields.append((num, wire, bytes(buf[pos:pos + 4])))
+            pos += 4
+        else:
+            raise ValueError("wire type %d tidak didukung" % wire)
+    return fields
+
+
+def decode_dnstap(payload):
+    """Decode satu pesan dnstap (top-level Dnstap).
+
+    Format top-level (diverifikasi dari byte asli dnsdist 1.7.3):
+      field 1 = identity (string, mis. "cegatan"), field 2 = version
+      (string, mis. "dnsdist 1.7.3"), field 14 = Message (bytes),
+      field 15 = type (varint, 1 = MESSAGE).
+    Field 3 (message) diterima juga sebagai fallback untuk kompatibilitas
+    dengan producer dnstap lain yang memakai skema lama.
+
+    Kembalikan dict {"type", "query_address", "query_message",
+    "response_message"} atau None bila field wajib tidak ada.
+    """
+    msg_bytes = None
+    fallback_bytes = None
+    for num, wire, val in parse_protobuf_fields(payload):
+        if num == 14 and wire == 2:
+            msg_bytes = val
+        elif num == 3 and wire == 2:
+            fallback_bytes = val
+    if msg_bytes is None:
+        msg_bytes = fallback_bytes
+    if msg_bytes is None:
+        return None
+    msg = {"type": None, "query_address": None,
+           "query_message": None, "response_message": None}
+    for num, wire, val in parse_protobuf_fields(msg_bytes):
+        if num == 1 and wire == 0:
+            msg["type"] = val
+        elif num == 4 and wire == 2:
+            msg["query_address"] = val
+        elif num == 10 and wire == 2:
+            msg["query_message"] = val
+        elif num == 14 and wire == 2:
+            msg["response_message"] = val
+    return msg
+
+
+# ---------------------------------------------------------------- DNS wire
+def read_name(msg, offset):
+    """Baca satu nama domain dari pesan DNS pada offset.
+
+    Menangani pointer kompresi (0xC0xx) dengan mengikuti pointer (maks 10
+    lompatan agar tidak loop). Kembalikan (nama_string, offset_lanjut) —
+    offset_lanjut adalah posisi setelah nama di lokasi semula (setelah
+    pointer bila ada pointer), agar parsing question/RR tetap jalan.
+    """
+    labels = []
+    next_off = None
+    jumps = 0
+    while True:
+        if offset >= len(msg):
+            raise ValueError("nama melampaui akhir pesan")
+        ln = msg[offset]
+        if ln == 0:
+            offset += 1
+            if next_off is None:
+                next_off = offset
+            break
+        if ln & 0xC0 == 0xC0:
+            if offset + 1 >= len(msg):
+                raise ValueError("pointer nama terpotong")
+            ptr = ((ln & 0x3F) << 8) | msg[offset + 1]
+            if next_off is None:
+                next_off = offset + 2
+            jumps += 1
+            if jumps > 10:
+                raise ValueError("terlalu banyak lompatan pointer")
+            offset = ptr
+            continue
+        if ln & 0xC0:
+            raise ValueError("label nama tidak valid")
+        offset += 1
+        if offset + ln > len(msg):
+            raise ValueError("label melampaui akhir pesan")
+        labels.append(msg[offset:offset + ln])
+        offset += ln
+    name = b".".join(labels).decode("ascii", "ignore")
+    return name, next_off
+
+
+def normalize_name(name):
+    """Lowercase + buang titik akhir. Kembalikan "" bila tidak valid."""
+    if not name:
+        return ""
+    name = name.lower().rstrip(".")
+    if not name or len(name) > 253:
+        return ""
+    if ".." in name or name.startswith(".") or name.endswith("."):
+        return ""
+    for ch in name:
+        if not (ch.isalnum() or ch in "._-"):
+            return ""
+    return name
+
+
+def parse_dns_message(data):
+    """Parse pesan DNS wire format (query atau response).
+
+    Kembalikan {"qname", "qtype", "rcode", "answers"}; answers berisi
+    tuple ("cname", domain) atau ("a", ip). Hanya RR CNAME dan A yang
+    diambil — sisanya dilewati. Pesan terpotong -> ValueError (untuk
+    question) atau berhenti parsing answer (untuk answer).
+    """
+    if len(data) < 12:
+        raise ValueError("pesan DNS terlalu pendek (< 12 byte)")
+    flags, qdcount, ancount = struct.unpack(">HHH", data[2:8])
+    rcode = flags & 0x000F
+    offset = 12
+    qname = ""
+    qtype = 0
+    for i in range(qdcount):
+        name, offset = read_name(data, offset)
+        if offset + 4 > len(data):
+            raise ValueError("question terpotong")
+        qt, _qc = struct.unpack(">HH", data[offset:offset + 4])
+        offset += 4
+        if i == 0:
+            qname, qtype = name, qt
+    answers = []
+    for _ in range(ancount):
+        try:
+            _name, offset = read_name(data, offset)
+            if offset + 10 > len(data):
+                break
+            rtype, _rclass, _ttl, rdlen = struct.unpack(
+                ">HHIH", data[offset:offset + 10])
+            offset += 10
+            if offset + rdlen > len(data):
+                break
+            rdata_off = offset
+            rdata = data[offset:offset + rdlen]
+            offset += rdlen
+            if rtype == 5:  # CNAME
+                try:
+                    cname, _ = read_name(data, rdata_off)
+                    cname = normalize_name(cname)
+                    if cname:
+                        answers.append(("cname", cname))
+                except ValueError:
+                    pass
+            elif rtype == 1 and rdlen == 4:  # A
+                answers.append(("a", socket.inet_ntop(socket.AF_INET, rdata)))
+        except ValueError:
+            break
+    return {"qname": normalize_name(qname), "qtype": qtype,
+            "rcode": rcode, "answers": answers}
+
+
+def ip_str(raw):
+    """Ubah IP mentah (4 atau 16 byte) jadi string. None bila tidak valid."""
+    if raw is None:
+        return None
+    try:
+        if len(raw) == 4:
+            return socket.inet_ntop(socket.AF_INET, raw)
+        if len(raw) == 16:
+            return socket.inet_ntop(socket.AF_INET6, raw)
+    except OSError:
+        return None
+    return None
+
+
+# ---------------------------------------------------------------- sinkhole
+class SinkholeTarget:
+    """Target halaman labuh dari /etc/dnsdist/sinkhole-target.
+
+    Satu baris: "cname <domain>" atau "ip <ipv4>". Dibaca ulang tiap 60
+    detik agar ikut perubahan dari dashboard. Bila file tidak ada / isi
+    tidak valid, nilai terakhir (atau default) tetap dipakai.
+    """
+
+    def __init__(self, path, refresh_seconds=60):
+        self.path = path
+        self.refresh_seconds = refresh_seconds
+        self.mode, self.value = DEFAULT_SINKHOLE
+        self._last_read = 0.0
+        self.refresh(force=True)
+
+    def refresh(self, force=False):
+        """Baca ulang file bila sudah waktunya (atau force)."""
+        now = time.monotonic()
+        if not force and now - self._last_read < self.refresh_seconds:
+            return
+        self._last_read = now
+        try:
+            with open(self.path, "r", encoding="ascii", errors="ignore") as fh:
+                line = fh.readline().strip()
+        except OSError:
+            return
+        parts = line.split()
+        if len(parts) != 2 or parts[0] not in ("cname", "ip"):
+            return
+        if parts[0] == "cname":
+            val = parts[1].lower().rstrip(".")
+            if val:
+                self.mode, self.value = "cname", val
+        else:
+            try:
+                socket.inet_aton(parts[1])
+            except OSError:
+                return
+            self.mode, self.value = "ip", parts[1]
+
+    def is_blocked(self, answers):
+        """True bila jawaban mengandung target sinkhole aktif."""
+        if self.mode == "cname":
+            return any(k == "cname" and v == self.value for k, v in answers)
+        return any(k == "a" and v == self.value for k, v in answers)
+
+
+# ---------------------------------------------------------------- CDB blocklist
+class CdbBlocklist:
+    """Cek apakah sebuah domain terblokir via file CDB trustpositif.
+
+    Dipakai karena CLIENT_QUERY (satu-satunya pesan dnstap yang ada untuk
+    SEMUA query, termasuk yang terblokir) tidak membawa jawaban — jadi
+    blokir tidak bisa dideteksi dari jawaban, melainkan dari apakah
+    domain (atau induknya, suffix match seperti dnsdist) ada di CDB.
+    Lookup memakai tool `cdb -q` (tinycdb) dengan cache per domain
+    (maks 10000 entri, FIFO) agar domain yang berulang tidak memanggil
+    subprocess berkali-kali. Cache dibersihkan bila file CDB berubah
+    (mtime), karena sync mengganti CDB secara atomik tiap 6 jam.
+    """
+
+    def __init__(self, cdb_path, max_cache=10000):
+        self.cdb_path = cdb_path
+        self.max_cache = max_cache
+        self.cache = {}
+        self.cache_order = deque(maxlen=max_cache)
+        self._cdb_mtime = None
+        self._refresh_mtime()
+
+    def _refresh_mtime(self):
+        try:
+            self._cdb_mtime = os.stat(self.cdb_path).st_mtime
+        except OSError:
+            self._cdb_mtime = None
+
+    def _cdb_changed(self):
+        try:
+            mtime = os.stat(self.cdb_path).st_mtime
+        except OSError:
+            return False
+        if self._cdb_mtime is None:
+            self._cdb_mtime = mtime
+            return False
+        if mtime != self._cdb_mtime:
+            self._cdb_mtime = mtime
+            return True
+        return False
+
+    def _lookup_one(self, domain):
+        """True bila domain (exact) ada di CDB. Subprocess `cdb -q`."""
+        import subprocess
+        try:
+            result = subprocess.run(
+                ["cdb", "-q", self.cdb_path, domain],
+                capture_output=True, timeout=5)
+            return result.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    def is_blocked(self, qname):
+        """True bila qname atau salah satu induknya ada di CDB.
+
+        Suffix match seperti dnsdist: mis. www.pornhub.com terblokir bila
+        pornhub.com ada di CDB. Label tunggal (TLD) tidak dicek.
+        """
+        if not qname:
+            return False
+        if self._cdb_changed():
+            self.cache.clear()
+            self.cache_order.clear()
+        if qname in self.cache:
+            return self.cache[qname]
+        blocked = False
+        parts = qname.split(".")
+        # Cek qname penuh, lalu induknya, berhenti di label tunggal.
+        for i in range(len(parts)):
+            suffix = ".".join(parts[i:])
+            if "." not in suffix:
+                break
+            if self._lookup_one(suffix):
+                blocked = True
+                break
+        if len(self.cache) >= self.max_cache:
+            oldest = self.cache_order.popleft()
+            self.cache.pop(oldest, None)
+        self.cache[qname] = blocked
+        self.cache_order.append(qname)
+        return blocked
+
+
+# ---------------------------------------------------------------- agregasi
+def top_n(counter, n, key="domain"):
+    """Top-N dari Counter: urut count desc, lalu nama asc (deterministik)."""
+    items = sorted(counter.items(), key=lambda kv: (-kv[1], kv[0]))[:n]
+    return [{key: name, "count": count} for name, count in items]
+
+
+_QTYPE_NAMES = {1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR",
+                15: "MX", 16: "TXT", 28: "AAAA", 33: "SRV", 43: "DS",
+                48: "DNSKEY", 65: "HTTPS"}
+
+
+def qtype_name(qtype):
+    """Nama tipe query DNS dari kode numerik; yang tidak dikenal -> 'other'."""
+    return _QTYPE_NAMES.get(int(qtype), "other")
+
+
+class Aggregator:
+    """Agregator event query dalam bucket per menit (memori terbatas).
+
+    Satu bucket per menit: {"domains": Counter, "clients": Counter,
+    "blocked": Counter}. Bucket lebih tua dari window+5 menit di-prune
+    tiap snapshot. Tiap Counter dibatasi 5000 entri unik — bila penuh,
+    entri baru di bucket itu diabaikan (bukan crash).
+    """
+
+    def __init__(self, window_minutes, max_recent, blocklist):
+        self.window_minutes = window_minutes
+        self.max_recent = max_recent
+        self.blocklist = blocklist
+        self.buckets = {}
+        self.last_blocked = deque(maxlen=max_recent)
+        # Bucket per detik untuk QPS real-time (jendela 60 detik).
+        # Tiap entri: detik_epoch -> [total, blocked]. Dibatasi 61 detik
+        # (60 detik jendela + 1 detik berjalan) agar memori tetap kecil
+        # walau trafik tinggi -- tidak menyimpan tiap query satu-satu.
+        self.qps_buckets = {}
+        self.qps_window_seconds = 60
+
+    def _qps_bucket(self, second):
+        bucket = self.qps_buckets.get(second)
+        if bucket is None:
+            bucket = [0, 0]
+            self.qps_buckets[second] = bucket
+        return bucket
+
+    @staticmethod
+    def _count(counter, key):
+        if key in counter:
+            counter[key] += 1
+        elif len(counter) < MAX_UNIQUE_PER_BUCKET:
+            counter[key] = 1
+        # Bila penuh: abaikan entri baru di bucket ini.
+
+    def _bucket(self, minute):
+        bucket = self.buckets.get(minute)
+        if bucket is None:
+            bucket = {"domains": Counter(), "clients": Counter(),
+                      "blocked": Counter(), "qtypes": Counter()}
+            self.buckets[minute] = bucket
+        return bucket
+
+    def add(self, client, qname, answers=None, qtype=0):
+        """Catat satu query selesai (dari CLIENT_QUERY).
+
+        Blokir ditentukan via lookup CDB (blocklist), bukan dari jawaban —
+        karena CLIENT_QUERY tidak membawa jawaban dan query terblokir
+        tidak pernah menghasilkan CLIENT_RESPONSE. Parameter answers
+        dipertahankan (opsional) untuk kompatibilitas, tapi tidak dipakai
+        untuk menentukan blokir. qtype (numerik DNS) dicatat untuk
+        perincian A/AAAA/MX/TXT di halaman Statistik (dnsdist web API
+        tidak menyediakan hitungan per qtype).
+        """
+        minute = int(time.time()) // 60
+        bucket = self._bucket(minute)
+        self._count(bucket["domains"], qname)
+        self._count(bucket["clients"], client)
+        if qtype:
+            self._count(bucket["qtypes"], qtype_name(qtype))
+        # Bucket QPS per detik (jendela 60 detik, real-time).
+        second = int(time.time())
+        qb = self._qps_bucket(second)
+        qb[0] += 1
+        if self.blocklist is not None and self.blocklist.is_blocked(qname):
+            self._count(bucket["blocked"], qname)
+            qb[1] += 1
+            self.last_blocked.appendleft({
+                "domain": qname,
+                "client": client,
+                "time": now_iso(),
+            })
+            return True
+        return False
+
+    def prune(self):
+        """Buang bucket lebih tua dari window+5 menit."""
+        cutoff = int(time.time()) // 60 - (self.window_minutes + 5)
+        for minute in [m for m in self.buckets if m < cutoff]:
+            del self.buckets[minute]
+
+    def snapshot(self):
+        """Bangun dict JSON sesuai skema dashboard (jendela aktif saja)."""
+        self.prune()
+        now_min = int(time.time()) // 60
+        start = now_min - self.window_minutes + 1
+        domains = Counter()
+        clients = Counter()
+        blocked = Counter()
+        qtypes = Counter()
+        for minute, bucket in self.buckets.items():
+            if minute < start:
+                continue
+            domains.update(bucket["domains"])
+            clients.update(bucket["clients"])
+            blocked.update(bucket["blocked"])
+            qtypes.update(bucket.get("qtypes", {}))
+        # QPS real-time: jumlah query 60 detik terakhir / 60.
+        # Bucket per detik di-prune agar tidak tumbuh tanpa batas.
+        now_sec = int(time.time())
+        qps_start = now_sec - self.qps_window_seconds + 1
+        for sec in [s for s in self.qps_buckets if s < qps_start]:
+            del self.qps_buckets[sec]
+        q_total = sum(v[0] for v in self.qps_buckets.values())
+        q_blocked = sum(v[1] for v in self.qps_buckets.values())
+        return {
+            "ok": True,
+            "updated_at": now_iso(),
+            "window_minutes": self.window_minutes,
+            "total_queries": sum(domains.values()),
+            "blocked_queries": sum(blocked.values()),
+            "qps": round(q_total / self.qps_window_seconds, 2),
+            "blocked_qps": round(q_blocked / self.qps_window_seconds, 2),
+            "qtypes": dict(qtypes),
+            "top_blocked_domains": top_n(blocked, 10, "domain"),
+            "top_clients": top_n(clients, 10, "client"),
+            "top_domains": top_n(domains, 10, "domain"),
+            "last_blocked": list(self.last_blocked),
+        }
+
+
+# ---------------------------------------------------------------- FrameStream
+class FrameBuffer:
+    """Akumulasi byte dari recv dan keluarkan frame lengkap.
+
+    Satu recv bisa berisi setengah frame atau beberapa frame — parsing
+    hanya bila frame lengkap tersedia. Dua jenis frame (format berbeda):
+      * Kontrol: 4 byte NOL + 4 byte panjang N + N byte isi kontrol.
+        Dikembalikan sebagai ("control", isi_kontrol).
+      * Data: 4 byte panjang N (bukan nol) + N byte payload protobuf.
+        Dikembalikan sebagai ("data", payload).
+    """
+
+    def __init__(self):
+        self.buf = bytearray()
+
+    def feed(self, data):
+        """Tambah byte, kembalikan list (jenis, isi) frame lengkap."""
+        self.buf += data
+        out = []
+        while True:
+            if len(self.buf) < 4:
+                break
+            first4 = bytes(self.buf[:4])
+            if first4 == CTRL_INDICATOR:
+                # Control frame: butuh 4 byte panjang + isi.
+                if len(self.buf) < 8:
+                    break
+                size = struct.unpack(">I", self.buf[4:8])[0]
+                if size > MAX_FRAME:
+                    raise ValueError("control frame terlalu besar: %d" % size)
+                if len(self.buf) < 8 + size:
+                    break
+                out.append(("control", bytes(self.buf[8:8 + size])))
+                del self.buf[:8 + size]
+            else:
+                # Data frame: 4 byte pertama = panjang payload.
+                size = struct.unpack(">I", self.buf[:4])[0]
+                if size > MAX_FRAME:
+                    raise ValueError("frame terlalu besar: %d byte" % size)
+                if len(self.buf) < 4 + size:
+                    break
+                out.append(("data", bytes(self.buf[4:4 + size])))
+                del self.buf[:4 + size]
+        return out
+
+
+def build_control_frame(ctype, content_type=None):
+    """Bangun satu control frame (siap kirim).
+
+    Format: indikator 4 byte NOL + panjang isi 4 byte BE + isi.
+    Isi: tipe kontrol 4 byte BE + [field CONTENT_TYPE: tipe 1 (4 byte) +
+    panjang (4 byte) + nilai] bila content_type diberikan.
+    """
+    content = struct.pack(">I", ctype)
+    if content_type is not None:
+        raw = content_type.encode("ascii")
+        content += (struct.pack(">I", CTRL_FIELD_CONTENT_TYPE)
+                    + struct.pack(">I", len(raw)) + raw)
+    return (CTRL_INDICATOR + struct.pack(">I", len(content)) + content)
+
+
+def build_data_frame(payload):
+    """Bungkus payload protobuf jadi data frame (length-prefixed)."""
+    return struct.pack(">I", len(payload)) + payload
+
+
+def handle_dnstap(payload, agg):
+    """Proses satu pesan protobuf dnstap (data frame).
+
+    Hanya CLIENT_QUERY (type 5) yang dihitung — satu per query, ada untuk
+    SEMUA query (termasuk yang terblokir). CLIENT_RESPONSE (type 6)
+    diabaikan agar tiap query dihitung sekali (dan karena query terblokir
+    tidak pernah menghasilkan CLIENT_RESPONSE). qname diambil dari
+    question section query_message; client IP dari query_address; blokir
+    ditentukan Aggregator via lookup CDB (bukan dari jawaban).
+    """
+    try:
+        ev = decode_dnstap(payload)
+    except ValueError as exc:
+        log("abaikan frame dnstap rusak: %s" % exc)
+        return
+    if ev is None or ev.get("type") != TYPE_CLIENT_QUERY:
+        return
+    client = ip_str(ev.get("query_address"))
+    if client is None:
+        return
+    parsed = None
+    query = ev.get("query_message")
+    if query:
+        try:
+            parsed = parse_dns_message(query)
+        except ValueError:
+            parsed = None
+    if parsed is None or not parsed["qname"]:
+        # Fallback: response_message (bila ada) — untuk kompatibilitas.
+        resp = ev.get("response_message")
+        if resp:
+            try:
+                parsed = parse_dns_message(resp)
+            except ValueError:
+                parsed = None
+    if parsed is None or not parsed["qname"]:
+        return
+    agg.add(client, parsed["qname"], parsed["answers"],
+            parsed.get("qtype") or 0)
+
+
+def parse_control_content(content):
+    """Parse isi control frame -> (tipe_kontrol, {field_type: nilai}).
+
+    Isi: 4 byte tipe + field TLV (tipe 4 byte + panjang 4 byte + nilai).
+    Field yang dibaca: CONTENT_TYPE (tipe 1) saja; field lain dilewati.
+    """
+    if len(content) < 4:
+        raise ValueError("isi control frame terlalu pendek")
+    ctype = struct.unpack(">I", content[:4])[0]
+    fields = {}
+    pos = 4
+    while pos + 8 <= len(content):
+        ftype, flen = struct.unpack(">II", content[pos:pos + 8])
+        pos += 8
+        if pos + flen > len(content):
+            raise ValueError("field control frame melampaui isi")
+        fields[ftype] = bytes(content[pos:pos + flen])
+        pos += flen
+    return ctype, fields
+
+
+def process_payload(payload, send_fn, agg):
+    """Proses satu frame FrameStream.
+
+    payload adalah ("control", isi) atau ("data", protobuf).
+    Control: READY -> balas ACCEPT; START/STOP dicatat; FINISH ->
+    ConnectionResetError (server selesai, reconnect). Data ->
+    handle_dnstap. send_fn(bytes) dipakai untuk membalas ACCEPT.
+    """
+    kind, data = payload
+    if kind == "control":
+        try:
+            ctype, _fields = parse_control_content(data)
+        except ValueError as exc:
+            log("control frame rusak, diabaikan: %s" % exc)
+            return
+        if ctype == CTRL_READY:
+            log("dnstap READY diterima, membalas ACCEPT")
+            send_fn(build_control_frame(CTRL_ACCEPT, CONTENT_TYPE))
+        elif ctype == CTRL_START:
+            log("dnstap START diterima, data mengalir")
+        elif ctype == CTRL_STOP:
+            log("dnstap STOP diterima")
+        elif ctype == CTRL_FINISH:
+            raise ConnectionResetError("dnstap FINISH diterima dari server")
+        else:
+            log("control frame tidak dikenal (tipe %d), diabaikan" % ctype)
+        return
+    handle_dnstap(data, agg)
+
+
+# ---------------------------------------------------------------- output
+def write_snapshot(agg, out_path):
+    """Tulis snapshot JSON secara atomik (.tmp + os.replace, mode 0644)."""
+    data = agg.snapshot()
+    parent = os.path.dirname(out_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = out_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False)
+        fh.write("\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, out_path)
+    log("snapshot: total=%d blocked=%d (jendela %dm)"
+        % (data["total_queries"], data["blocked_queries"],
+           data["window_minutes"]))
+    return data
+
+
+# ---------------------------------------------------------------- sesi
+def sleep_interruptible(seconds, shutdown):
+    """Tidur yang bisa dibatalkan cepat oleh SIGTERM/SIGINT."""
+    end = time.monotonic() + seconds
+    while not shutdown["flag"]:
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.2, remaining))
+
+
+def run_session(sock, agg, args, shutdown):
+    """Satu sesi FrameStream: baca frame sampai putus / shutdown.
+
+    Socket memakai timeout 1 detik agar loop bisa menulis snapshot
+    berkala dan merespon shutdown tanpa menunggu data.
+    """
+    fbuf = FrameBuffer()
+    last_write = time.monotonic()
+    while not shutdown["flag"]:
+        try:
+            data = sock.recv(65536)
+        except socket.timeout:
+            data = None
+        if data == b"":
+            raise ConnectionResetError("dnsdist menutup koneksi dnstap")
+        if data:
+            try:
+                payloads = fbuf.feed(data)
+            except ValueError as exc:
+                raise ConnectionResetError("framing rusak: %s" % exc)
+            for payload in payloads:
+                process_payload(payload, sock.sendall, agg)
+        now = time.monotonic()
+        if now - last_write >= args.interval:
+            write_snapshot(agg, args.out)
+            last_write = now
+
+
+def main(argv=None):
+    """Entry point: parse argumen, lalu loop connect -> sesi -> reconnect."""
+    parser = argparse.ArgumentParser(
+        description="Collector log per query Cegatan via dnstap (FrameStream).")
+    parser.add_argument("--socket", default="/run/dnsdist/dnstap.sock",
+                        help="path socket Unix dnstap dnsdist")
+    parser.add_argument("--out", default="/var/lib/cegatan/dnstap/aggregates.json",
+                        help="path file JSON agregat")
+    parser.add_argument("--sinkhole-target", default="/etc/dnsdist/sinkhole-target",
+                        help="file target halaman labuh (cname <domain>|ip <ipv4>)")
+    parser.add_argument("--cdb", default="/var/lib/dnsdist/trustpositif.cdb",
+                        help="file CDB blocklist untuk deteksi blokir")
+    parser.add_argument("--window-minutes", type=int, default=60,
+                        help="jendela agregasi top list (menit)")
+    parser.add_argument("--interval", type=int, default=30,
+                        help="detik antar penulisan snapshot JSON")
+    parser.add_argument("--max-recent", type=int, default=50,
+                        help="jumlah entri last_blocked yang disimpan")
+    parser.add_argument("--self-test", action="store_true",
+                        help="jalankan self-test lalu keluar")
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        ok = run_self_test()
+        print("SELF-TEST OK" if ok else "SELF-TEST GAGAL", flush=True)
+        return 0 if ok else 1
+
+    if args.window_minutes < 1 or args.interval < 1 or args.max_recent < 1:
+        print("window-minutes, interval, dan max-recent harus >= 1",
+              file=sys.stderr)
+        return 2
+
+    sinkhole = SinkholeTarget(args.sinkhole_target)
+    blocklist = CdbBlocklist(args.cdb)
+    agg = Aggregator(args.window_minutes, args.max_recent, blocklist)
+
+    shutdown = {"flag": False}
+
+    def _handler(signum, _frame):
+        shutdown["flag"] = True
+
+    signal.signal(signal.SIGTERM, _handler)
+    signal.signal(signal.SIGINT, _handler)
+
+    log("dnstap-collector start: socket=%s out=%s window=%dm interval=%ds "
+        "max_recent=%d sinkhole=%s %s"
+        % (args.socket, args.out, args.window_minutes, args.interval,
+           args.max_recent, sinkhole.mode, sinkhole.value))
+    # Tulis snapshot awal (list kosong, ok:true) agar dashboard langsung
+    # punya file yang valid walau belum ada data.
+    try:
+        write_snapshot(agg, args.out)
+    except OSError as exc:
+        log("peringatan: snapshot awal gagal ditulis: %s" % exc)
+
+    # MODE SERVER: bind + listen pada socket Unix. dnsdist (client) akan
+    # connect ke socket ini. Direktori parent dibuat bila belum ada.
+    parent = os.path.dirname(args.socket)
+    if parent:
+        try:
+            os.makedirs(parent, exist_ok=True)
+        except OSError as exc:
+            log("gagal membuat direktori socket %s: %s" % (parent, exc))
+            return 1
+    try:
+        os.unlink(args.socket)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        log("peringatan: tidak bisa hapus socket lama %s: %s"
+            % (args.socket, exc))
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        server.bind(args.socket)
+    except OSError as exc:
+        log("gagal bind socket %s: %s" % (args.socket, exc))
+        return 1
+    # Izin socket: pemilik _dnsdist + mode 0770 — hanya dnsdist (dan root)
+    # yang bisa connect. Stream query DNS adalah data sensitif, jangan
+    # world-readable. Bila user _dnsdist tidak ada (mis. sandbox test),
+    # tetap chmod 0770 dan lanjut (untuk test, bukan produksi).
+    try:
+        import pwd
+        pw = pwd.getpwnam("_dnsdist")
+        os.chown(args.socket, pw.pw_uid, pw.pw_gid)
+    except (KeyError, OSError, ImportError) as exc:
+        log("peringatan: tidak bisa set pemilik socket ke _dnsdist: %s" % exc)
+    try:
+        os.chmod(args.socket, 0o770)
+    except OSError as exc:
+        log("peringatan: tidak bisa chmod socket: %s" % exc)
+    server.listen(1)
+    server.settimeout(1.0)
+    log("mendengarkan dnstap di %s (dnsdist connect sebagai client)"
+        % args.socket)
+
+    last_write = time.monotonic()
+    while not shutdown["flag"]:
+        try:
+            conn, _addr = server.accept()
+        except socket.timeout:
+            # Tidak ada koneksi baru — tetap tulis snapshot berkala agar
+            # file tidak basi (dashboard menganggap >5 menit sebagai basi).
+            now = time.monotonic()
+            if now - last_write >= args.interval:
+                try:
+                    write_snapshot(agg, args.out)
+                except OSError as exc:
+                    log("peringatan: snapshot gagal ditulis: %s" % exc)
+                last_write = now
+            continue
+        except OSError as exc:
+            log("accept gagal: %s" % exc)
+            sleep_interruptible(1, shutdown)
+            continue
+        log("dnsdist terhubung (dnstap)")
+        conn.settimeout(1.0)
+        try:
+            run_session(conn, agg, args, shutdown)
+        except (OSError, ValueError) as exc:
+            log("koneksi dnstap putus: %s" % exc)
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        last_write = time.monotonic()
+        if shutdown["flag"]:
+            break
+        log("menunggu koneksi dnstap berikutnya")
+
+    # Cleanup: tutup listener + hapus socket file.
+    try:
+        server.close()
+    except OSError:
+        pass
+    try:
+        os.unlink(args.socket)
+    except OSError:
+        pass
+    # Tulis snapshot terakhir sebelum keluar (SIGTERM/SIGINT), exit 0.
+    try:
+        write_snapshot(agg, args.out)
+    except OSError as exc:
+        log("peringatan: snapshot akhir gagal ditulis: %s" % exc)
+    log("dnstap-collector berhenti")
+    return 0
+
+
+# ---------------------------------------------------------------- self-test
+# Encoder minimal HANYA untuk self-test (bukan bagian jalur produksi).
+def _enc_varint(n):
+    out = bytearray()
+    while True:
+        byte = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def _enc_field_varint(num, val):
+    return _enc_varint((num << 3) | 0) + _enc_varint(val)
+
+
+def _enc_field_bytes(num, data):
+    return _enc_varint((num << 3) | 2) + _enc_varint(len(data)) + data
+
+
+def _enc_name(name):
+    out = bytearray()
+    for label in name.split("."):
+        raw = label.encode("ascii")
+        out.append(len(raw))
+        out += raw
+    out.append(0)
+    return bytes(out)
+
+
+def _enc_dns_query(qname, qtype=1):
+    """Pesan DNS query wire format (header + 1 question)."""
+    header = struct.pack(">HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0)
+    return header + _enc_name(qname) + struct.pack(">HH", qtype, 1)
+
+
+def _enc_dns_response(qname, qtype, answers):
+    """Pesan DNS response wire format.
+
+    answers: list (rtype, rdata_bytes). Nama answer memakai pointer
+    kompresi 0xC00C ke question (menguji parser pointer).
+    """
+    header = struct.pack(">HHHHHH", 0x1234, 0x8180, 1, len(answers), 0, 0)
+    question = _enc_name(qname) + struct.pack(">HH", qtype, 1)
+    body = bytearray()
+    for rtype, rdata in answers:
+        body += b"\xc0\x0c"
+        body += struct.pack(">HHIH", rtype, 1, 300, len(rdata))
+        body += rdata
+    return header + question + bytes(body)
+
+
+def _enc_dnstap_client_response(client_ip, qname, answers, qtype=1):
+    """Satu pesan dnstap CLIENT_RESPONSE (type 6) lengkap.
+
+    Format top-level mengikuti byte asli dnsdist 1.7.3: field 1 = identity
+    ("cegatan"), field 2 = version ("dnsdist 1.7.3"), field 14 = Message,
+    field 15 = type (1 = MESSAGE).
+    """
+    query_msg = _enc_dns_query(qname, qtype)
+    resp_msg = _enc_dns_response(qname, qtype, answers)
+    raw_ip = socket.inet_aton(client_ip)
+    message = b""
+    message += _enc_field_varint(1, TYPE_CLIENT_RESPONSE)
+    message += _enc_field_bytes(4, raw_ip)
+    message += _enc_field_bytes(10, query_msg)
+    message += _enc_field_bytes(14, resp_msg)
+    message += _enc_field_varint(8, 1764980000)
+    message += _enc_field_varint(9, 123456789)
+    dnstap = b""
+    dnstap += _enc_field_bytes(1, b"cegatan")
+    dnstap += _enc_field_bytes(2, b"dnsdist 1.7.3")
+    dnstap += _enc_field_bytes(14, message)
+    dnstap += _enc_field_varint(15, 1)
+    return dnstap
+
+
+def _enc_dnstap_client_query(client_ip, qname):
+    """Satu pesan dnstap CLIENT_QUERY (type 5) — harus DIABAIKAN."""
+    query_msg = _enc_dns_query(qname, 1)
+    message = b""
+    message += _enc_field_varint(1, TYPE_CLIENT_QUERY)
+    message += _enc_field_bytes(4, socket.inet_aton(client_ip))
+    message += _enc_field_bytes(10, query_msg)
+    dnstap = b""
+    dnstap += _enc_field_bytes(1, b"cegatan")
+    dnstap += _enc_field_bytes(2, b"dnsdist 1.7.3")
+    dnstap += _enc_field_bytes(14, message)
+    dnstap += _enc_field_varint(15, 1)
+    return dnstap
+
+
+class _FakeSocket:
+    """Pengganti socket untuk self-test: merekam byte yang dikirim."""
+
+    def __init__(self):
+        self.sent = bytearray()
+
+    def sendall(self, data):
+        self.sent += data
+
+
+def run_self_test():
+    """Self-test end-to-end parser + agregator dengan data sintetis.
+
+    Skenario: CLIENT_RESPONSE pornhub.com (CNAME lamanlabuh = terblokir)
+    dan google.com (A 142.250.1.2 = lolos) dari klien 192.168.1.10, plus
+    satu CLIENT_QUERY yang harus diabaikan. Byte stream dipecah di tengah
+    frame untuk menguji framing parsial. Assert: total=2, blocked=1,
+    top_blocked berisi pornhub.com, top_domains berisi keduanya,
+    last_blocked berisi pornhub.com.
+    """
+    import tempfile
+
+    checks = []
+
+    def check(label, cond):
+        checks.append((label, bool(cond)))
+        print("  [%s] %s" % ("OK " if cond else "GAGAL", label), flush=True)
+        return cond
+
+    print("SELF-TEST dnstap-collector", flush=True)
+
+    # Blocklist palsu untuk test agregasi (bukan CDB asli — agar test
+    # mandiri tanpa file CDB). pornhub.com terblokir, google.com tidak.
+    # Lookup CDB asli diuji terpisah di bawah (bila binary `cdb` ada).
+    class _FakeBlocklist:
+        def __init__(self, blocked):
+            self.blocked = set(blocked)
+
+        def is_blocked(self, qname):
+            parts = qname.split(".")
+            for i in range(len(parts)):
+                suffix = ".".join(parts[i:])
+                if "." not in suffix:
+                    break
+                if suffix in self.blocked:
+                    return True
+            return False
+
+    tmpdir = tempfile.mkdtemp(prefix="dnstap-test-")
+    blocklist = _FakeBlocklist({"pornhub.com"})
+    agg = Aggregator(60, 50, blocklist)
+
+    # Bangun stream: READY, START, QUERY pornhub (terblokir), QUERY
+    # google (lolos), RESPONSE example (type 6, harus DIABAIKAN).
+    stream = bytearray()
+    stream += build_control_frame(CTRL_READY, CONTENT_TYPE)
+    stream += build_control_frame(CTRL_START)
+    stream += build_data_frame(_enc_dnstap_client_query(
+        "192.168.1.10", "pornhub.com"))
+    stream += build_data_frame(_enc_dnstap_client_query(
+        "192.168.1.10", "google.com"))
+    stream += build_data_frame(_enc_dnstap_client_response(
+        "192.168.1.10", "example.com",
+        [(1, socket.inet_aton("93.184.216.34"))]))
+
+    # Umpan dalam dua potongan (pecah di tengah frame) untuk uji framing.
+    fake = _FakeSocket()
+    fbuf = FrameBuffer()
+    cut = len(stream) // 2 + 7  # titik potong di tengah sebuah frame
+    payloads = fbuf.feed(bytes(stream[:cut])) + fbuf.feed(bytes(stream[cut:]))
+    check("frame ter-parse semua (5 payload)", len(payloads) == 5)
+    for payload in payloads:
+        process_payload(payload, fake.sendall, agg)
+
+    # ACCEPT harus terkirim sebagai balasan READY.
+    # Format control frame: indikator 4 byte NOL + panjang isi 4 byte BE +
+    # isi (tipe kontrol 4 byte + field CONTENT_TYPE: tipe 1 + panjang +
+    # nilai).
+    sent = bytes(fake.sent)
+    check("ACCEPT terkirim setelah READY", len(sent) >= 4)
+    if len(sent) >= 4:
+        check("ACCEPT: indikator 4 byte NOL",
+              sent[:4] == CTRL_INDICATOR)
+        alen = struct.unpack(">I", sent[4:8])[0]
+        acontent = sent[8:8 + alen]
+        check("ACCEPT: tipe kontrol 1 (ACCEPT)",
+              len(acontent) >= 4
+              and struct.unpack(">I", acontent[:4])[0] == CTRL_ACCEPT)
+        check("ACCEPT: field CONTENT_TYPE = protobuf:dnstap.Dnstap",
+              len(acontent) >= 12
+              and struct.unpack(">I", acontent[4:8])[0] == CTRL_FIELD_CONTENT_TYPE
+              and struct.unpack(">I", acontent[8:12])[0] == len(CONTENT_TYPE)
+              and acontent[12:12 + len(CONTENT_TYPE)].decode("ascii") == CONTENT_TYPE)
+
+    # Frame READY ASLI dari dnsdist 1.7.3 (ditangkap 2026-12-06, 42 byte):
+    # indikator 4 byte NOL + panjang 34 + isi (tipe READY=4 + field
+    # CONTENT_TYPE tipe 1 + panjang 22 + "protobuf:dnstap.Dnstap").
+    # Ini mengunci format kontrol fstrm yang benar — implementasi awal
+    # yang menyamakan kontrol dengan data frame GAGAL di byte ini
+    # ("field number 0 tidak sah").
+    real_ready = bytes.fromhex(
+        "00000000" "00000022" "00000004" "00000001" "00000016"
+        "70726f746f6275663a646e737461702e446e73746170")
+    fbuf2 = FrameBuffer()
+    fake2 = _FakeSocket()
+    agg2 = Aggregator(60, 50, blocklist)
+    frames2 = fbuf2.feed(real_ready)
+    check("READY asli dnsdist: 1 frame kontrol ter-parse",
+          len(frames2) == 1 and frames2[0][0] == "control")
+    if frames2 and frames2[0][0] == "control":
+        ctype2, fields2 = parse_control_content(frames2[0][1])
+        check("READY asli: tipe kontrol 4 (READY)",
+              ctype2 == CTRL_READY)
+        check("READY asli: field CONTENT_TYPE = protobuf:dnstap.Dnstap",
+              fields2.get(CTRL_FIELD_CONTENT_TYPE, b"").decode("ascii") == CONTENT_TYPE)
+        process_payload(frames2[0], fake2.sendall, agg2)
+        check("READY asli: ACCEPT terkirim sebagai balasan",
+              len(bytes(fake2.sent)) == 42
+              and bytes(fake2.sent)[:4] == CTRL_INDICATOR)
+
+    # Pesan dnstap ASLI dari dnsdist 1.7.3 (ditangkap 2026-12-06): data
+    # frame CLIENT_QUERY (type 5) untuk pornhub.com dari 127.0.0.1.
+    # Mengunci format top-level (field 14 = Message) — decoder lama yang
+    # membaca field 3 mengembalikan None untuk byte ini.
+    real_dnstap = bytes.fromhex(
+        "0a076365676174616e"
+        "120d646e736469737420312e372e33"
+        "7801"
+        "7259"
+        "08051801100122047f00000130f0a4032a047f0000013835"
+        "40f79cd1d8064dc87ed716"
+        "5234"
+        "04aa0120000100000000000107706f726e68756203636f6d00"
+        "0001000100002904d000000000000c000a0008a6b7529392fb8aa3")
+    ev = decode_dnstap(real_dnstap)
+    check("dnstap asli: ter-decode (bukan None)",
+          ev is not None)
+    if ev is not None:
+        check("dnstap asli: type == 5 (CLIENT_QUERY)",
+              ev.get("type") == TYPE_CLIENT_QUERY)
+        check("dnstap asli: query_address == 127.0.0.1",
+              ip_str(ev.get("query_address")) == "127.0.0.1")
+        parsed_real = parse_dns_message(ev.get("query_message") or b"")
+        check("dnstap asli: qname == pornhub.com",
+              parsed_real["qname"] == "pornhub.com")
+        # CLIENT_QUERY kini DIHITUNG (bukan diabaikan): pornhub.com ada di
+        # fake blocklist, jadi total +1 dan blocked +1.
+        before = agg.snapshot()
+        handle_dnstap(real_dnstap, agg)
+        after = agg.snapshot()
+        check("dnstap asli: CLIENT_QUERY dihitung (total +1, blocked +1)",
+              after["total_queries"] == before["total_queries"] + 1
+              and after["blocked_queries"] == before["blocked_queries"] + 1)
+
+    # Setelah stream (pornhub QUERY + google QUERY + example RESPONSE
+    # diabaikan) + 1 QUERY pornhub asli: total=3, blocked=2.
+    snap = agg.snapshot()
+    check("total_queries == 3 (2 stream + 1 asli; RESPONSE diabaikan)",
+          snap["total_queries"] == 3)
+    check("blocked_queries == 2 (pornhub x2)",
+          snap["blocked_queries"] == 2)
+    top_blocked = [e["domain"] for e in snap["top_blocked_domains"]]
+    check("top_blocked_domains berisi pornhub.com",
+          top_blocked == ["pornhub.com"])
+    top_domains = sorted(e["domain"] for e in snap["top_domains"])
+    check("top_domains berisi pornhub.com + google.com",
+          top_domains == ["google.com", "pornhub.com"])
+    top_clients = snap["top_clients"]
+    check("top_clients: 192.168.1.10 count 2 + 127.0.0.1 count 1",
+          len(top_clients) == 2
+          and top_clients[0]["client"] == "192.168.1.10"
+          and top_clients[0]["count"] == 2
+          and top_clients[1]["client"] == "127.0.0.1"
+          and top_clients[1]["count"] == 1)
+    last = snap["last_blocked"]
+    check("last_blocked: 2x pornhub.com (newest first, 127.0.0.1 dulu)",
+          len(last) == 2 and last[0]["domain"] == "pornhub.com"
+          and last[0]["client"] == "127.0.0.1"
+          and last[1]["domain"] == "pornhub.com"
+          and last[1]["client"] == "192.168.1.10")
+
+    # Output JSON: tulis atomik ke temp, baca balik, cek skema.
+    out_path = os.path.join(tmpdir, "aggregates.json")
+    write_snapshot(agg, out_path)
+    with open(out_path, "r", encoding="utf-8") as fh:
+        back = json.load(fh)
+    check("JSON round-trip: ok=true, window=60",
+          back.get("ok") is True and back.get("window_minutes") == 60)
+    check("JSON round-trip: total/blocked konsisten",
+          back.get("total_queries") == 3 and back.get("blocked_queries") == 2)
+
+    # QPS real-time: 3 query dalam 60 detik terakhir -> qps = 3/60 = 0.05,
+    # blocked 2/60 = 0.03. (Ketiga query di atas masuk dalam 60 detik
+    # terakhir karena baru saja ditambahkan ke `agg`.)
+    snap_qps = agg.snapshot()
+    check("QPS: qps == 0.05 (3 query / 60 dtk)",
+          snap_qps.get("qps") == 0.05)
+    check("QPS: blocked_qps == 0.03 (2 terblokir / 60 dtk)",
+          snap_qps.get("blocked_qps") == 0.03)
+    check("QPS: bucket per detik dibatasi (<= 61 entri)",
+          len(agg.qps_buckets) <= 61)
+
+    # Perincian qtype: ketiga query di atas bertipe A (qtype 1) --
+    # 2 stream + 1 asli. (handle_dnstap meneruskan parsed qtype.)
+    check("qtypes: A == 3 (2 stream + 1 asli)",
+          snap_qps.get("qtypes", {}).get("A") == 3)
+    check("qtype_name: 28 -> AAAA, 15 -> MX, 16 -> TXT, 99 -> other",
+          qtype_name(28) == "AAAA" and qtype_name(15) == "MX"
+          and qtype_name(16) == "TXT" and qtype_name(99) == "other")
+
+    # Parser DNS langsung: pointer kompresi + qname uppercase dinormalisasi.
+    resp = _enc_dns_response("Pornhub.COM", 1,
+                             [(5, _enc_name("lamanlabuh.aduankonten.id"))])
+    parsed = parse_dns_message(resp)
+    check("parse DNS: pointer 0xC00C + lowercase qname",
+          parsed["qname"] == "pornhub.com"
+          and parsed["answers"] == [("cname", "lamanlabuh.aduankonten.id")])
+
+    # Mode sinkhole ip: A == target dianggap terblokir.
+    sink_ip_path = os.path.join(tmpdir, "sinkhole-ip")
+    with open(sink_ip_path, "w") as fh:
+        fh.write("ip 10.1.221.250\n")
+    sink_ip = SinkholeTarget(sink_ip_path)
+    check("mode ip: A 10.1.221.250 terblokir",
+          sink_ip.is_blocked([("a", "10.1.221.250")]) is True)
+    check("mode ip: A lain tidak terblokir",
+          sink_ip.is_blocked([("a", "142.250.1.2")]) is False)
+    check("mode ip: CNAME tidak terblokir (hanya A)",
+          sink_ip.is_blocked([("cname", "lamanlabuh.aduankonten.id")]) is False)
+
+    # CdbBlocklist dengan CDB asli (bila binary `cdb` tersedia): bangun
+    # CDB kecil berisi pornhub.com, lalu uji exact + suffix + negatif.
+    import shutil
+    import subprocess
+    if shutil.which("cdb"):
+        cdb_in = os.path.join(tmpdir, "test-cdb-input.txt")
+        cdb_file = os.path.join(tmpdir, "test.cdb")
+        with open(cdb_in, "w") as fh:
+            # Format input cdb: +<len>,0:<key>-> lalu baris kosong.
+            fh.write("+11,0:pornhub.com->\n")
+            fh.write("\n")
+        built = subprocess.run(
+            ["cdb", "-c", cdb_file, cdb_in],
+            capture_output=True, timeout=10)
+        check("CDB test berhasil dibangun",
+              built.returncode == 0 and os.path.exists(cdb_file))
+        if built.returncode == 0 and os.path.exists(cdb_file):
+            bl = CdbBlocklist(cdb_file)
+            check("CDB: pornhub.com terblokir (exact)",
+                  bl.is_blocked("pornhub.com") is True)
+            check("CDB: www.pornhub.com terblokir (suffix)",
+                  bl.is_blocked("www.pornhub.com") is True)
+            check("CDB: google.com tidak terblokir",
+                  bl.is_blocked("google.com") is False)
+            check("CDB: cache — pemanggilan kedua konsisten",
+                  bl.is_blocked("pornhub.com") is True
+                  and bl.is_blocked("google.com") is False)
+    else:
+        print("  [SKIP] binary `cdb` tidak ada, uji CdbBlocklist dilewati",
+              flush=True)
+
+    failed = [label for label, cond in checks if not cond]
+    print("SELF-TEST: %d/%d lolos"
+          % (len(checks) - len(failed), len(checks)), flush=True)
+    if failed:
+        print("SELF-TEST gagal pada: %s" % ", ".join(failed), flush=True)
+        return False
+    return True
+
+
+if __name__ == "__main__":
+    sys.exit(main())

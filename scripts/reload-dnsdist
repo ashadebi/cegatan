@@ -1,0 +1,33 @@
+#!/bin/sh
+# reload-dnsdist -- "reload" konfigurasi dnsdist (dipakai dashboard,
+# dashboard/lib/api.py reload_dnsdist()).
+#
+# MEKANISME SEBENARNYA: `systemctl restart dnsdist` (BUKAN reload/SIGHUP).
+# Alasan (dibuktikan 5 Des 2026 di mesin baru, dnsdist 1.7.3): dnsdist
+# yang jalan dengan --supervised MATI bila menerima SIGHUP -- proses
+# "killed, signal=HUP", DNS mati, `systemctl reload` rc=0 tapi service
+# inactive. Ini terjadi dengan config LAMA maupun BARU, jadi bukan salah
+# config -- SIGHUP memang tidak bisa dipakai untuk reload di build ini.
+# Unit dnsdist bawaan Debian memang TIDAK punya ExecReload (dan JANGAN
+# ditambahkan: ExecReload + SIGHUP = membunuh dnsdist).
+#
+# Restart singkat (~2 detik, dapat diterima di mesin testing): stop
+# (SIGTERM) + start (ExecStartPre check-config ikut jalan, jadi config
+# rusak TIDAK akan membuat service start). Sudoers dashboard + shim
+# /opt/cegatan/bin/systemctl HANYA mengizinkan "restart dnsdist".
+#
+# TIDAK menjalankan `dnsdist --check-config` di sini: check-config
+# membaca secret /etc/dnsdist/*.key (mode 640 root:_dnsdist) yang
+# tidak bisa dibaca user dashboard (cegatan). Validasi config
+# dilakukan ExecStartPre saat start; bukti restart berhasil adalah
+# verifikasi dig oleh dashboard (api.py _verify_sinkhole), bukan rc
+# perintah ini semata.
+set -eu
+
+if systemctl restart dnsdist; then
+    echo "reload-dnsdist: systemctl restart dnsdist OK"
+    exit 0
+fi
+
+echo "reload-dnsdist: systemctl restart dnsdist GAGAL" >&2
+exit 1

@@ -1,0 +1,14 @@
+# cegatan-rtbh-merge.timer -- tiap 6 jam (offset 30 menit dari grid sync)
+# Plus: ikut jalan otomatis setelah sync-domains-isp (lihat service).
+
+[Unit]
+Description=Cegatan gabung lapis RTBH (tiap 6 jam)
+
+[Timer]
+OnCalendar=*-*-* 00,06,12,18:30:00
+RandomizedDelaySec=300
+Persistent=true
+Unit=cegatan-rtbh-merge.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,14 @@
+# cegatan-sync-domains-isp.timer -- harian 03:30 WIB
+# (di luar jam sibuk; file ~222 MB, unduh resume + checksum oleh script)
+
+[Unit]
+Description=Cegatan sync file domains_isp Komdigi (harian)
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=300
+Persistent=true
+Unit=cegatan-sync-domains-isp.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,48 @@
+# cegatan-sync-domains-isp.service -- sync file domains_isp Komdigi
+#
+# Menjalankan sync-domains-isp.sh: unduh domains_isp, parse (domain +
+# 828 IP), tulis lapis RTBH domains-isp.conf, lalu picu rtbh-merge
+# (Wants di bawah + After di cegatan-rtbh-merge.service).
+# Timer pendamping: cegatan-sync-domains-isp.timer (harian 03:30).
+# Exit 2 = DITAHAN pagar jumlah (bukan error) -> dianggap sukses.
+
+[Unit]
+Description=Cegatan sync file domains_isp Komdigi
+After=network-online.target
+Wants=network-online.target cegatan-rtbh-merge.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=1800
+User=root
+ExecStart=/opt/cegatan/scripts/sync-domains-isp.sh
+SuccessExitStatus=0 2
+StandardOutput=journal
+StandardError=journal
+# Hardening (H7). Service ini mengunduh + parse data dari internet
+# sebagai root, jadi sandboxing membatasi kerusakan bila parser/feed
+# jahat. User= tetap root (lihat catatan di bawah).
+#   ProtectSystem=strict: seluruh / + /etc read-only, kecuali
+#     ReadWritePaths. Script ini menulis: /var/lib/cegatan (unduhan,
+#     daftar, state, sync-runs), /var/log/cegatan (log),
+#     /var/lock/cegatan (flock), /etc/bird (lapis domains-isp.conf
+#     + gabungan kominfo_blackhole.conf via rtbh-merge yang dipicu
+#     script ini sebagai anak proses, + birdc configure).
+#   CapabilityBoundingSet: SENGAJA TIDAK kosong. Bounding set kosong
+#     TERBUKTI memecahkan service ini (diuji 2026-12-04): root tanpa
+#     CAP_DAC_OVERRIDE tidak bisa menulis ke /var/lib/cegatan yang
+#     dimiliki cegatan:cegatan mode 750/755. Set minimal di bawah ini
+#     adalah yang dibutuhkan script (tulis ke dir milik user lain,
+#     cp -a preservasi owner, chmod). Pengosongan penuh baru mungkin
+#     bila service pindah ke user khusus + kepemilikan direktori
+#     dirapikan -- butuh keputusan/desain lanjutan (lihat README).
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/cegatan /var/log/cegatan /var/lock/cegatan /etc/bird
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

@@ -1,0 +1,71 @@
+# cegatan-dashboard.service -- dashboard web Cegatan
+#
+# Dijalankan sebagai user khusus "cegatan" (dibuat install.sh).
+# Dashboard memanggil birdc / unbound-control / systemctl / journalctl
+# dengan nama polos; agar perintah yang butuh root tetap jalan, service
+# ini memakai PATH dengan /opt/cegatan/bin di depan -- berisi shim yang
+# memvalidasi argumen lalu memanggil sudo untuk perintah yang diizinkan
+# (lihat /etc/sudoers.d/cegatan-dashboard, dibuat install.sh).
+# JANGAN set NoNewPrivileges=yes di sini: sudo butuh setuid.
+# JANGAN juga pakai ProtectKernelTunables / ProtectHostname /
+# RestrictAddressFamilies / SystemCallFilter: systemd 252 (Debian 12)
+# MENYALAKAN NoNewPrivileges secara paksa bila opsi-opsi itu dipakai
+# (dibuktikan 5 Des 2026 dengan bisect satu-per-satu dan kombinasi:
+# ProtectKernelTunables, ProtectHostname, RestrictAddressFamilies
+# masing-masing sendiri membuat NoNewPrivs: 1; SystemCallFilter sendiri
+# TIDAK, tapi SystemCallFilter + salah satu opsi namespace lain
+# (PrivateTmp / ProtectSystem / ProtectHome) juga membuat NoNewPrivs: 1;
+# dan NoNewPrivileges=no eksplisit TIDAK bisa menimpa paksaan itu).
+# Akibatnya sudo dari proses dashboard selalu gagal ("no new privileges
+# flag is set") dan bird/unbound/reload dnsdist tidak jalan.
+# Opsi yang tersisa (ProtectSystem=strict, PrivateTmp, ProtectHome,
+# ReadWritePaths) TIDAK menyalakan NoNewPrivileges -- sudah dibuktikan
+# sebagai satu set lengkap (NoNewPrivs: 0) -- jadi sandbox yang tersisa
+# tetap aman dipakai.
+# Catatan: systemd 257 (Debian 13) tidak lagi memaksa flag ini untuk
+# opsi-opsi di atas (VM lama NoNewPrivs: 0 dengan unit yang sama).
+# Hardening (M13): /etc TIDAK lagi terbuka penuh -- ProtectSystem=strict
+# dengan ReadWritePaths hanya ke jalur yang memang ditulis dashboard
+# (acl.conf + whitelist.lua di /etc/dnsdist, custom.conf RTBH,
+# custom-sources.json + cegatan.conf di /etc/cegatan, DB/backup/
+# sync-status di /var/lib/cegatan, log di /var/log/cegatan).
+# Bila dashboard butuh menulis jalur baru di luar daftar ini, service
+# akan gagal dengan "Read-only file system" -- tambahkan jalurnya ke
+# ReadWritePaths, jangan longgarkan ke ProtectSystem=true/penuh.
+
+[Unit]
+Description=Cegatan dashboard (DNS filtering appliance)
+After=network-online.target dnsdist.service unbound.service bird.service
+# Wants (BUKAN Requires): dashboard HARUS tetap jalan bila dnsdist /
+# unbound / bird berhenti atau di-restart. Alasan (dibuktikan 5 Des
+# 2026): dashboard sendiri yang me-restart dnsdist lewat helper
+# reload-dnsdist; dengan Requires=, setiap `systemctl restart dnsdist`
+# ikut me-restart dashboard di tengah request (respons API hilang,
+# HTTP 000, padahal perubahan sudah diterapkan). Selain itu dashboard
+# adalah alat monitoring -- ia harus tetap hidup untuk melaporkan
+# bahwa dnsdist sedang mati, bukan ikut mati bersamanya.
+Wants=network-online.target dnsdist.service unbound.service bird.service
+
+[Service]
+Type=simple
+User=cegatan
+Group=cegatan
+WorkingDirectory=/opt/cegatan/dashboard
+Environment=PATH=/opt/cegatan/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/bin/python3 /opt/cegatan/dashboard/app.py --config /etc/cegatan/cegatan.conf
+ExecStartPre=/usr/bin/python3 /opt/cegatan/dashboard/app.py --config /etc/cegatan/cegatan.conf --init-db
+Restart=on-failure
+RestartSec=5
+PrivateTmp=yes
+ProtectSystem=strict
+# Catatan: /etc/bird/rtbh-sources ditulis sebagai DIREKTORI (bukan
+# file custom.conf saja) karena dashboard menulis via atomic_write:
+# temp file dibuat di direktori yang sama lalu di-rename. File lain
+# di direktori itu (kominfo.conf, domains-isp.conf) tetap aman:
+# milik root mode 640 root:cegatan -- dashboard hanya bisa baca,
+# tidak bisa tulis.
+ReadWritePaths=/etc/dnsdist /etc/bird/rtbh-sources /etc/cegatan /var/lib/cegatan /var/log/cegatan
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

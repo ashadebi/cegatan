@@ -1,0 +1,180 @@
+/* ==========================================================================
+   CEGATAN — app.css (layout)
+   Sidebar kiri + header + area konten. Responsif: di layar kecil sidebar
+   menjadi bar atas yang bisa dilipat. TANPA dependensi eksternal.
+   ========================================================================== */
+
+.app-shell {
+  display: flex;
+  min-height: 100vh;
+}
+
+/* ---------- Sidebar ---------- */
+.sidebar {
+  width: 248px;
+  flex: 0 0 248px;
+  background: var(--green-dark);
+  color: #eaf3ec;
+  display: flex;
+  flex-direction: column;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 16px 16px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+}
+.brand img {
+  width: 44px;
+  height: 44px;
+  object-fit: contain;
+  border-radius: 8px;
+  background: #fff;
+  padding: 2px;
+}
+.brand-name { font-size: 19px; font-weight: 800; letter-spacing: 1px; color: #fff; }
+.brand-sub { font-size: 11.5px; color: var(--green-olive); }
+.nav {
+  flex: 1;
+  overflow-y: auto;
+  padding: 10px 8px;
+}
+.nav button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  font-size: 13.5px;
+  background: none;
+  border: none;
+  border-radius: 6px;
+  color: #d9e8dc;
+  padding: 9px 12px;
+  cursor: pointer;
+}
+.nav button:hover { background: rgba(255, 255, 255, 0.10); color: #fff; }
+.nav button.active { background: var(--green); color: #fff; font-weight: 700; }
+.nav .nav-section {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.8px;
+  color: var(--green-olive);
+  padding: 12px 12px 4px;
+}
+.sidebar-foot {
+  padding: 12px 16px;
+  border-top: 1px solid rgba(255, 255, 255, 0.14);
+  font-size: 12px;
+  color: #bcd2bf;
+}
+
+/* ---------- Area utama ---------- */
+.main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px 20px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+  position: sticky;
+  top: 0;
+  z-index: 50;
+  flex-wrap: wrap;
+}
+.topbar h1 { margin: 0; flex: 1; min-width: 180px; }
+.topbar .svc-status { display: flex; gap: 6px; flex-wrap: wrap; }
+.topbar .user-box { display: flex; align-items: center; gap: 10px; }
+.content { padding: 20px; max-width: 1180px; width: 100%; margin: 0 auto; }
+
+/* ---------- Grid kartu ---------- */
+.grid { display: grid; gap: 16px; }
+.grid-2 { grid-template-columns: repeat(2, 1fr); }
+.grid-3 { grid-template-columns: repeat(3, 1fr); }
+.grid-4 { grid-template-columns: repeat(4, 1fr); }
+.grid .card { margin-bottom: 0; }
+.stat-card .stat-big { margin-top: 2px; }
+
+/* ---------- Login ---------- */
+.login-page {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--panel);
+  padding: 20px;
+}
+.login-card {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+  width: 100%;
+  max-width: 400px;
+  padding: 32px 28px 28px;
+  text-align: center;
+}
+.login-logo {
+  display: block;
+  margin: 0 auto 10px;
+  max-width: 240px;
+  width: 100%;
+  height: auto;
+}
+.login-name {
+  font-size: 26px;
+  font-weight: 800;
+  letter-spacing: 3px;
+  color: var(--green);
+  margin: 4px 0 2px;
+}
+.login-tag { color: var(--text-secondary); font-size: 13px; margin-bottom: 22px; }
+.login-card form { text-align: left; }
+.login-card .btn { margin-top: 4px; }
+/* Garis fokus input login orange sesuai logo; tombol tetap hijau. */
+.login-card input:focus {
+  outline: 2px solid var(--orange);
+  outline-offset: 0;
+  border-color: var(--orange);
+}
+
+/* ---------- Responsif ---------- */
+.menu-toggle {
+  display: none;
+  background: var(--green);
+  color: #fff;
+  border: none;
+  border-radius: 6px;
+  padding: 8px 12px;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+@media (max-width: 960px) {
+  .grid-4 { grid-template-columns: repeat(2, 1fr); }
+  .grid-3 { grid-template-columns: repeat(2, 1fr); }
+}
+
+@media (max-width: 720px) {
+  .app-shell { flex-direction: column; }
+  .sidebar {
+    width: 100%;
+    flex: none;
+    height: auto;
+    position: static;
+  }
+  .sidebar .nav { display: none; }
+  .sidebar.open .nav { display: block; }
+  .sidebar-foot { display: none; }
+  .menu-toggle { display: inline-block; }
+  .grid-2, .grid-3, .grid-4 { grid-template-columns: 1fr; }
+  .content { padding: 14px; }
+  .topbar { padding: 10px 14px; }
+  .login-card { padding: 24px 18px; }
+  .login-logo { max-width: 200px; }
+}
