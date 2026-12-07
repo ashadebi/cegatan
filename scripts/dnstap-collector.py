@@ -29,6 +29,12 @@ Agregasi:
     CLIENT_RESPONSE, karena jawaban spoof tidak melewati response action).
   * Blokir dideteksi via lookup CDB trustpositif (suffix match, cache) —
     bukan dari jawaban, karena CLIENT_QUERY tidak membawa jawaban.
+  * Hitungan kumulatif domain terblokir per hari (WIB) disimpan
+    DailyBlockedCounter ke blocked-daily.json (di direktori yang sama
+    dengan aggregates.json) + arsip blocked-YYYY-MM-DD.json 7 hari
+    terakhir — untuk endpoint dashboard /api/v1/top-blocked. File
+    ditulis tiap kali snapshot ditulis; hitungan bertahan walau
+    collector di-restart (file dimuat ulang saat start).
   * Output JSON ditulis atomik (file .tmp + os.replace) tiap --interval detik
     dan saat SIGTERM/SIGINT.
 
@@ -491,10 +497,11 @@ class Aggregator:
     entri baru di bucket itu diabaikan (bukan crash).
     """
 
-    def __init__(self, window_minutes, max_recent, blocklist):
+    def __init__(self, window_minutes, max_recent, blocklist, daily=None):
         self.window_minutes = window_minutes
         self.max_recent = max_recent
         self.blocklist = blocklist
+        self.daily = daily  # DailyBlockedCounter (None = hitungan harian mati)
         self.buckets = {}
         self.last_blocked = deque(maxlen=max_recent)
         # Bucket per detik untuk QPS real-time (jendela 60 detik).
@@ -551,6 +558,8 @@ class Aggregator:
         if self.blocklist is not None and self.blocklist.is_blocked(qname):
             self._count(bucket["blocked"], qname)
             qb[1] += 1
+            if self.daily is not None:
+                self.daily.add(qname)
             self.last_blocked.appendleft({
                 "domain": qname,
                 "client": client,
@@ -603,6 +612,163 @@ class Aggregator:
             "top_domains": top_n(domains, 10, "domain"),
             "last_blocked": list(self.last_blocked),
         }
+
+
+# ---------------------------------------------------------------- hitung harian
+DAILY_FILE = "blocked-daily.json"
+DAILY_ARCHIVE_PREFIX = "blocked-"
+DAILY_RETAIN_DAYS = 7
+DAILY_MAX_DOMAINS = 20000
+
+
+class DailyBlockedCounter:
+    """Penghitung kumulatif domain TERBLOKIR per hari (WIB).
+
+    Untuk statistik "Domain Terblokir Terbanyak" di dashboard — menjawab
+    "xvideos.com berapa banyak, pornhub.com berapa banyak" — yang tidak
+    bisa dijawab agregat 60 menit (hilang tiap restart collector).
+
+    File blocked-daily.json di direktori yang sama dengan aggregates.json:
+      {"date": "YYYY-MM-DD", "domains": {domain: count}, "total": N}
+    Ditulis tiap kali snapshot ditulis (tiap --interval detik). Saat
+    start, file hari ini dimuat ulang agar hitungan bertahan walau
+    collector di-restart. Bila tanggal berganti (tengah malam WIB),
+    hari kemarin diarsipkan ke blocked-YYYY-MM-DD.json (disimpan 7 hari
+    terakhir, yang lebih lama dihapus) lalu hitungan hari ini direset.
+    """
+
+    def __init__(self, out_dir, retain_days=DAILY_RETAIN_DAYS,
+                 now_fn=None):
+        self.out_dir = out_dir
+        self.retain_days = retain_days
+        self._now = now_fn or (lambda: datetime.now(WIB))
+        self.date = self._today()
+        self.domains = Counter()
+        self.total = 0
+        self._load()
+
+    def _today(self):
+        return self._now().strftime("%Y-%m-%d")
+
+    @property
+    def daily_path(self):
+        return os.path.join(self.out_dir, DAILY_FILE)
+
+    def _archive_path(self, date_str):
+        return os.path.join(self.out_dir,
+                            "%s%s.json" % (DAILY_ARCHIVE_PREFIX, date_str))
+
+    def _load(self):
+        """Muat file hari ini (bila ada + tanggalnya cocok).
+
+        Bila file berisi tanggal kemarin (collector mati semalam),
+        arsipkan dulu lalu reset — jangan campur hitungan dua hari."""
+        try:
+            with open(self.daily_path, encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, dict):
+            return
+        saved_date = raw.get("date")
+        domains = raw.get("domains")
+        if not isinstance(domains, dict):
+            return
+        if saved_date == self.date:
+            for name, count in domains.items():
+                try:
+                    self.domains[str(name)] = int(count)
+                except (TypeError, ValueError):
+                    continue
+            self.total = sum(self.domains.values())
+        elif isinstance(saved_date, str) and saved_date < self.date:
+            self._archive(saved_date, domains)
+            self._prune()
+        # saved_date di masa depan (jam mundur): abaikan isinya.
+
+    def _archive(self, date_str, domains):
+        """Simpan hitungan satu hari ke file arsip (bila ada isinya)."""
+        if not domains:
+            return
+        clean = {}
+        for name, count in domains.items():
+            try:
+                clean[str(name)] = int(count)
+            except (TypeError, ValueError):
+                continue
+        if not clean:
+            return
+        data = {"date": date_str, "domains": clean,
+                "total": sum(clean.values())}
+        try:
+            os.makedirs(self.out_dir, exist_ok=True)
+            tmp = self._archive_path(date_str) + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False)
+                fh.write("\n")
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, self._archive_path(date_str))
+        except OSError as exc:
+            log("peringatan: arsip harian %s gagal ditulis: %s"
+                % (date_str, exc))
+
+    def _prune(self):
+        """Hapus arsip harian lebih tua dari retain_days."""
+        cutoff = (self._now().date()
+                  - timedelta(days=self.retain_days)).strftime("%Y-%m-%d")
+        try:
+            names = os.listdir(self.out_dir)
+        except OSError:
+            return
+        for name in names:
+            if not (name.startswith(DAILY_ARCHIVE_PREFIX)
+                    and name.endswith(".json")):
+                continue
+            date_part = name[len(DAILY_ARCHIVE_PREFIX):-len(".json")]
+            if date_part < cutoff:
+                try:
+                    os.unlink(os.path.join(self.out_dir, name))
+                except OSError:
+                    pass
+
+    def _rollover_if_needed(self):
+        today = self._today()
+        if today != self.date:
+            self._archive(self.date, dict(self.domains))
+            self._prune()
+            self.date = today
+            self.domains = Counter()
+            self.total = 0
+
+    def add(self, domain):
+        """Catat satu query terblokir untuk domain ini (hari WIB ini)."""
+        if not domain:
+            return
+        self._rollover_if_needed()
+        if domain in self.domains:
+            self.domains[domain] += 1
+        elif len(self.domains) < DAILY_MAX_DOMAINS:
+            self.domains[domain] = 1
+        # Bila sudah 20000 domain unik: abaikan domain baru (bukan crash).
+        self.total += 1
+
+    def write(self):
+        """Tulis blocked-daily.json secara atomik (mode 0644)."""
+        self._rollover_if_needed()
+        data = {"date": self.date,
+                "domains": dict(self.domains),
+                "total": self.total}
+        try:
+            os.makedirs(self.out_dir, exist_ok=True)
+            tmp = self.daily_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False)
+                fh.write("\n")
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, self.daily_path)
+        except OSError as exc:
+            log("peringatan: hitungan harian gagal ditulis: %s" % exc)
+        return data
 
 
 # ---------------------------------------------------------------- FrameStream
@@ -779,6 +945,11 @@ def write_snapshot(agg, out_path):
     log("snapshot: total=%d blocked=%d (jendela %dm)"
         % (data["total_queries"], data["blocked_queries"],
            data["window_minutes"]))
+    # Hitungan harian ikut ditulis tiap snapshot (bukan hanya saat ada
+    # query) agar file selalu segar + rollover tengah malam tetap jalan
+    # walau trafik sepi.
+    if agg.daily is not None:
+        agg.daily.write()
     return data
 
 
@@ -855,7 +1026,12 @@ def main(argv=None):
 
     sinkhole = SinkholeTarget(args.sinkhole_target)
     blocklist = CdbBlocklist(args.cdb)
-    agg = Aggregator(args.window_minutes, args.max_recent, blocklist)
+    # Hitungan harian domain terblokir (persisten, per hari WIB) untuk
+    # endpoint dashboard /api/v1/top-blocked: file blocked-daily.json di
+    # direktori yang sama dengan aggregates.json.
+    daily = DailyBlockedCounter(os.path.dirname(args.out) or ".")
+    agg = Aggregator(args.window_minutes, args.max_recent, blocklist,
+                     daily=daily)
 
     shutdown = {"flag": False}
 
@@ -1114,7 +1290,8 @@ def run_self_test():
 
     tmpdir = tempfile.mkdtemp(prefix="dnstap-test-")
     blocklist = _FakeBlocklist({"pornhub.com"})
-    agg = Aggregator(60, 50, blocklist)
+    daily = DailyBlockedCounter(tmpdir)
+    agg = Aggregator(60, 50, blocklist, daily=daily)
 
     # Bangun stream: READY, START, QUERY pornhub (terblokir), QUERY
     # google (lolos), RESPONSE example (type 6, harus DIABAIKAN).
@@ -1254,6 +1431,86 @@ def run_self_test():
           back.get("ok") is True and back.get("window_minutes") == 60)
     check("JSON round-trip: total/blocked konsisten",
           back.get("total_queries") == 3 and back.get("blocked_queries") == 2)
+
+    # Hitungan harian (ditulis write_snapshot bersama aggregates.json):
+    # 2 query pornhub terblokir tercatat, google (lolos) tidak.
+    check("harian (agg): pornhub 2x tercatat, total 2",
+          agg.daily is not None
+          and agg.daily.domains.get("pornhub.com") == 2
+          and agg.daily.total == 2
+          and agg.daily.domains.get("google.com") is None)
+    daily_path = os.path.join(tmpdir, "blocked-daily.json")
+    check("harian (agg): blocked-daily.json ditulis",
+          os.path.isfile(daily_path))
+    if os.path.isfile(daily_path):
+        with open(daily_path, "r", encoding="utf-8") as fh:
+            back_daily = json.load(fh)
+        check("harian (agg): tanggal hari ini WIB + pornhub 2 + total 2",
+              back_daily.get("date")
+              == datetime.now(WIB).strftime("%Y-%m-%d")
+              and back_daily.get("domains", {}).get("pornhub.com") == 2
+              and back_daily.get("total") == 2)
+        # Reload: instance baru memuat hitungan hari ini (bertahan restart).
+        daily_reload = DailyBlockedCounter(tmpdir)
+        check("harian (agg): reload memuat pornhub 2",
+              daily_reload.domains.get("pornhub.com") == 2
+              and daily_reload.total == 2)
+
+    # Rollover + arsip + prune + reset, dengan jam yang dikendalikan:
+    # hari 1 (7 Des 23:59) -> hari 2 (8 Des 00:01).
+    ddir = os.path.join(tmpdir, "daily")
+    os.makedirs(ddir, exist_ok=True)
+    day1 = datetime(2026, 12, 7, 23, 59, tzinfo=WIB)
+    day2 = datetime(2026, 12, 8, 0, 1, tzinfo=WIB)
+    now_holder = {"now": day1}
+    dc = DailyBlockedCounter(ddir, now_fn=lambda: now_holder["now"])
+    dc.add("pornhub.com")
+    dc.add("pornhub.com")
+    dc.add("xvideos.com")
+    check("harian rollover: pornhub 2, xvideos 1, total 3 (hari 1)",
+          dc.domains.get("pornhub.com") == 2
+          and dc.domains.get("xvideos.com") == 1 and dc.total == 3)
+    dc.write()
+    with open(os.path.join(ddir, "blocked-daily.json"),
+              "r", encoding="utf-8") as fh:
+        back_d1 = json.load(fh)
+    check("harian rollover: file hari 1 tanggal 2026-12-07 + count benar",
+          back_d1.get("date") == "2026-12-07"
+          and back_d1.get("domains", {}).get("pornhub.com") == 2
+          and back_d1.get("total") == 3)
+    # Arsip palsu 8 hari lalu (2026-11-29) untuk uji prune (>7 hari).
+    old_date = "2026-11-29"
+    with open(os.path.join(ddir, "blocked-%s.json" % old_date),
+              "w", encoding="utf-8") as fh:
+        json.dump({"date": old_date, "domains": {"a.com": 1},
+                   "total": 1}, fh)
+    now_holder["now"] = day2
+    dc.add("sbobet.com")
+    check("harian rollover: arsip 2026-12-07 dibuat saat ganti hari",
+          os.path.isfile(os.path.join(ddir, "blocked-2026-12-07.json")))
+    arch_path = os.path.join(ddir, "blocked-2026-12-07.json")
+    if os.path.isfile(arch_path):
+        with open(arch_path, "r", encoding="utf-8") as fh:
+            back_arch = json.load(fh)
+        check("harian rollover: arsip berisi pornhub 2 + xvideos 1",
+              back_arch.get("domains", {}).get("pornhub.com") == 2
+              and back_arch.get("domains", {}).get("xvideos.com") == 1
+              and back_arch.get("total") == 3)
+    check("harian rollover: hari baru reset (sbobet 1, total 1)",
+          dc.domains.get("sbobet.com") == 1 and dc.total == 1
+          and dc.domains.get("pornhub.com") is None)
+    check("harian rollover: arsip >7 hari (2026-11-29) terhapus",
+          not os.path.exists(
+              os.path.join(ddir, "blocked-2026-11-29.json")))
+    dc2 = DailyBlockedCounter(ddir, now_fn=lambda: day2)
+    check("harian rollover: reload hari 2 (file masih hari 1) reset kosong",
+          dc2.domains.get("sbobet.com") is None and dc2.total == 0)
+    # Setelah write() hari 2, reload memuat hitungan hari 2 (jalur normal:
+    # di produksi write() jalan tiap 30 detik).
+    dc.write()
+    dc3 = DailyBlockedCounter(ddir, now_fn=lambda: day2)
+    check("harian rollover: reload hari 2 memuat sbobet 1 (setelah write)",
+          dc3.domains.get("sbobet.com") == 1 and dc3.total == 1)
 
     # QPS real-time: 3 query dalam 60 detik terakhir -> qps = 3/60 = 0.05,
     # blocked 2/60 = 0.03. (Ketiga query di atas masuk dalam 60 detik

@@ -165,6 +165,7 @@ server.
 |---|---|---|---|
 | GET | `/api/v1/summary` | login | Status layanan (+`since`), QPS, rasio blokir (fraksi), `total_queries`, `blocked`, sync terakhir, sesi BGP (`bird.rtbh_routes`); sekaligus menyimpan agregat menit ini |
 | GET | `/api/v1/live` | login | QPS (angka `qps` + `blocked_qps`), blocked/allowed, `blocked_ratio` (fraksi 0-1), cache hit ratio (fraksi), `latency_avg_us` (mikrodetik; p95/p99 tidak tersedia), riwayat 60 menit, services, bird, last_sync. `top_blocked_domains`/`top_clients`/`top_domains`/`recent_blocked` dari agregat dnstap (jendela 60 menit); bila log per query belum aktif, list kosong + penjelasan di `top_domains_note` |
+| GET | `/api/v1/top-blocked?range=today\|7d` | login | Domain terblokir terbanyak DENGAN JUMLAH per domain (`domains`: `[{domain, count, pct}]` top 20 terurut desc + `total` + `date` + `range`). `today` = hitungan hari ini (WIB) dari `blocked-daily.json`; `7d` = jumlah 7 hari terakhir (hari ini + 6 arsip `blocked-YYYY-MM-DD.json`). Bila file harian belum ada, list kosong + `note`. Dipakai kartu "Domain Terblokir Terbanyak" di Statistik DNS (tabel + tombol Hari ini / 7 hari) dan top 5 di Ringkasan |
 | GET | `/api/v1/stats/dns?minutes=60` | login | Lalu lintas (`total`,`qps`,`udp`=total-tcp-tls-doh,`tcp`,`tls`,`dot`=tls,`doh`; per tipe query tidak tersedia — lihat `traffic.note`), penegakan (`blocked`,`allowed`,`acl_refused`), rekursi (`recursive`/`recursed`,`cache_hits`,`cache_hit_ratio` fraksi,`avg_time_ms`,`expired`), hasil (`rcodes`={SERVFAIL,NXDOMAIN}), kinerja (`avg_latency_ms`,`queue`=requestlist.avg,`load`,`memory_bytes`,`cache_size`; p95/`unbound_connections` tidak tersedia) + riwayat agregat |
 | GET | `/api/v1/blacklist?q=<domain>` | login | Status SATU file efektif `trustpositif.cdb` (merge Kominfo + custom) + daftar custom (`lists/custom-domains.txt`): ada/tidak, ukuran, mtime, jumlah record; bila `q` diisi: lookup suffix-aware `cdb -q` + cek daftar custom + status whitelist + asal domain (`sources`); plus riwayat sync + field `sync_status` (status sync slave Kominfo dari `sync-status.json`, lihat "Blacklist — status sync slave Kominfo" di bawah) + field `merge` (manifest merge) + field `sources_info` (info file per sumber) |
 | GET | `/api/v1/metrics-status` | login | Status exporter (`exporters`: dnsdist/unbound/bird/dashboard, masing-masing `name`/`url`/`status` "up"/"down") + status komponen + contoh scrape config Prometheus |
@@ -705,6 +706,23 @@ dig berhasil.
   dikenal kembali ke `today`. Kartu "Grafik QPS" di Live Monitor memakai
   endpoint ini (tombol Hari ini / 48 jam / 7 hari, refresh tiap 60
   detik); grafik live 5-detik yang lama diganti model ini.
+- **Domain terblokir terbanyak + jumlah per domain**
+  (`GET /api/v1/top-blocked?range=today|7d`, default `today`):
+  hitungan kumulatif per domain dari log per query (dnstap) — menjawab
+  "xvideos.com berapa banyak, pornhub.com berapa banyak", bukan cuma
+  nama domain #1. Sumber: `blocked-daily.json` (ditulis
+  `cegatan-dnstap-collector` tiap 30 detik, di direktori yang sama
+  dengan `aggregates.json`; bertahan walau collector di-restart) +
+  arsip `blocked-YYYY-MM-DD.json` 7 hari terakhir (dibuat tiap tengah
+  malam WIB; arsip lebih lama dihapus). `today` = hari ini saja;
+  `7d` = jumlah 7 hari terakhir. Mengembalikan `domains` top 20
+  (`{domain, count, pct}` — `pct` = persen dari total) + `total` +
+  `date` + `range` + `note` (bila file harian belum ada). Kartu
+  "Domain Terblokir Terbanyak" di Statistik DNS memakai endpoint ini
+  (tabel Domain + Jumlah Terblokir + %, tombol Hari ini / 7 hari);
+  Ringkasan menampilkan top 5 hari ini. Catatan: hitungan mulai dari
+  collector versi baru dijalankan — hari-hari sebelum deploy tidak
+  punya data (bukan 0 palsu, melainkan `note`).
 - **"Terblokir" di Ringkasan/Live/Statistik** juga dari dnstap
   (`blocked_queries`, jendela 60 menit) + rasio dari jendela yang sama,
   bukan dari dnsdist rule-drop (selalu 0). `total_queries` tetap total

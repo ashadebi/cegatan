@@ -200,7 +200,30 @@
         '<dt>AS lokal</dt><dd class="num">' + A.esc(A.pick(bgp, ['local_as', 'as'], '—')) + '</dd>' +
         '<dt>Route terpasang</dt><dd class="num">' + A.fmtNum(A.pick(bgp, ['rtbh_routes', 'routes', 'prefix_count', 'jumlah_route'], A.pick(o, ['rtbh_routes']))) + '</dd>' +
         '<dt>Peer</dt><dd>' + A.esc(bgpPeer || '—') + '</dd>' +
-        '</dl></div>';
+        '</dl></div>' +
+        '<div class="card" style="margin-top:16px"><h2>Domain Terblokir Terbanyak (Hari Ini)</h2><div id="top-blocked-today"><p class="muted">Memuat…</p></div></div>';
+      // Top 5 domain terblokir hari ini (dengan jumlah) — dari hitungan
+      // harian dnstap (/top-blocked), bukan jendela 60 menit.
+      var tbBox = document.getElementById('top-blocked-today');
+      if (tbBox) {
+        A.get('/top-blocked?range=today').then(function (tb) {
+          if (!stillOn('ringkasan')) return;
+          var rows = A.asArray(tb.domains || []).slice(0, 5);
+          if (!rows.length) {
+            tbBox.innerHTML = '<div class="empty">' + A.esc(tb.note || 'Belum ada domain terblokir hari ini.') + '</div>';
+            return;
+          }
+          tbBox.innerHTML = rows.map(function (r) {
+            var name = A.pick(r, ['domain', 'name'], '—');
+            var cnt = Number(A.pick(r, ['count', 'jumlah'], 0)) || 0;
+            return '<div style="display:flex;justify-content:space-between;gap:8px;font-size:13px;padding:4px 0;border-bottom:1px solid var(--border)">' +
+              '<span class="mono">' + A.esc(name) + '</span><span class="num" style="font-weight:700">' + A.fmtNum(cnt) + '</span></div>';
+          }).join('') + '<p class="muted">Total terblokir hari ini: <b class="num">' + A.fmtNum(tb.total) + '</b> — lihat tabel lengkap di Statistik DNS.</p>';
+        }).catch(function () {
+          if (!stillOn('ringkasan')) return;
+          tbBox.innerHTML = '<div class="empty">Tidak dapat memuat data.</div>';
+        });
+      }
     }).catch(function (err) { showError(err, viewEl); });
   }
   function statCard(label, big, sub) {
@@ -421,9 +444,57 @@
           ['Ukuran cache', ['cache_size', 'cache_bytes'], function (v) { return A.fmtBytes(v); }]
         ]) + '<p class="muted">Latensi p95, koneksi ke Unbound, dan ukuran cache tidak tersedia dari statistik saat ini (hanya rata-rata; Unbound ini tidak mengeluarkan statistik memori cache).</p></div>' +
         '<div class="card"><h2>Catatan retensi</h2><p>Agregat disimpan bertingkat: per menit untuk beberapa hari, per jam untuk beberapa minggu, per hari untuk jangka panjang. Log per query (bila diaktifkan) disimpan terpisah dengan retensi pendek dan aksesnya tercatat.</p></div>' +
+        '<div class="card"><h2>Domain Terblokir Terbanyak</h2>' +
+        '<div style="margin-bottom:8px">' +
+        '<button class="btn btn-sm" data-tb-range="today">Hari ini</button> ' +
+        '<button class="btn btn-sm" data-tb-range="7d">7 hari</button>' +
+        '</div><div id="top-blocked-table"><p class="muted">Memuat…</p></div>' +
+        '<p class="muted">Hitungan kumulatif per domain dari log per query (dnstap): berapa kali tiap domain ditanya DAN terblokir — mis. xvideos.com 123, pornhub.com 98. Hari ini = sejak awal hari WIB; 7 hari = dijumlahkan 7 hari terakhir. Bila collector belum menulis hitungan harian, tabel kosong.</p></div>' +
         '</div>';
       var rc = document.getElementById('chart-rcodes');
       if (rc && rcodePairs.length) C.bars(rc, rcodePairs);
+      // Tabel domain terblokir terbanyak (hitungan harian, /top-blocked).
+      var tbRange = 'today';
+      var tbBox = document.getElementById('top-blocked-table');
+      function loadTopBlocked() {
+        if (!tbBox) return;
+        A.get('/top-blocked?range=' + tbRange).then(function (tb) {
+          if (!stillOn('stats')) return;
+          var rows = A.asArray(tb.domains || []);
+          var total = Number(tb.total || 0);
+          if (!rows.length) {
+            tbBox.innerHTML = '<div class="empty">' + A.esc(tb.note || 'Belum ada domain terblokir pada rentang ini.') + '</div>';
+            return;
+          }
+          tbBox.innerHTML = '<div class="table-wrap"><table class="tbl"><thead><tr><th>#</th><th>Domain</th><th>Jumlah Terblokir</th><th>%</th></tr></thead><tbody>' +
+            rows.map(function (r, i) {
+              var name = A.pick(r, ['domain', 'name'], '—');
+              var cnt = Number(A.pick(r, ['count', 'jumlah'], 0)) || 0;
+              var pct = total ? (cnt / total * 100) : 0;
+              return '<tr><td class="num">' + (i + 1) + '</td><td class="mono">' + A.esc(name) + '</td><td class="num">' + A.fmtNum(cnt) + '</td><td class="num">' + pct.toFixed(1).replace('.', ',') + ' %</td></tr>';
+            }).join('') + '</tbody></table></div>' +
+            '<p class="muted">Total terblokir ' + (tbRange === '7d' ? '7 hari terakhir' : 'hari ini') + ': <b class="num">' + A.fmtNum(total) + '</b></p>';
+        }).catch(function (err) {
+          if (!stillOn('stats')) return;
+          tbBox.innerHTML = '<div class="empty">' + A.esc(err.message || 'Gagal memuat.') + '</div>';
+        });
+      }
+      var tbBtns = viewEl.querySelectorAll('[data-tb-range]');
+      function markTbRange() {
+        tbBtns.forEach(function (b) {
+          var on = b.getAttribute('data-tb-range') === tbRange;
+          b.className = 'btn btn-sm' + (on ? ' btn-accent' : ' btn-secondary');
+        });
+      }
+      tbBtns.forEach(function (b) {
+        b.addEventListener('click', function () {
+          tbRange = b.getAttribute('data-tb-range');
+          markTbRange();
+          loadTopBlocked();
+        });
+      });
+      markTbRange();
+      loadTopBlocked();
     }).catch(function (err) { showError(err, viewEl); });
   }
 

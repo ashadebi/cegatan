@@ -46,6 +46,10 @@ cdb_main = /var/lib/dnsdist/trustpositif.cdb
 # dashboard untuk menu Live Monitor). Bila file tidak ada/basi, dashboard
 # menampilkan penjelasan, bukan data karangan.
 dnstap_aggregates = /var/lib/cegatan/dnstap/aggregates.json
+# Hitungan harian domain terblokir (untuk /api/v1/top-blocked): file
+# blocked-daily.json + arsip blocked-YYYY-MM-DD.json ditulis collector
+# ke DIREKTORI YANG SAMA dengan aggregates.json (tidak ada kunci config
+# terpisah); dashboard membacanya dari sana.
 # SATU file efektif: tidak ada lagi CDB custom terpisah. Semua domain
 # (Kominfo + custom) digabung merge-blacklist.sh ke cdb_main.
 # lists_dir: daftar domain per sumber (satu file per sumber) --

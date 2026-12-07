@@ -589,6 +589,84 @@ def read_dnstap_aggregates(config):
     return out
 
 
+def _read_daily_blocked_file(path):
+    """Baca satu file hitungan harian -> ({domain: count}, date).
+
+    Kembalikan ({}, None) bila file tidak ada / tidak valid."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError):
+        return {}, None
+    if not isinstance(raw, dict):
+        return {}, None
+    domains = raw.get("domains")
+    if not isinstance(domains, dict):
+        return {}, None
+    out = {}
+    for name, count in domains.items():
+        try:
+            out[str(name)] = int(count)
+        except (TypeError, ValueError):
+            continue
+    date = raw.get("date") if isinstance(raw.get("date"), str) else None
+    return out, date
+
+
+def read_top_blocked(config, range_key):
+    """Domain terblokir terbanyak + JUMLAH per domain (hitungan harian).
+
+    Sumber: blocked-daily.json + arsip blocked-YYYY-MM-DD.json di
+    direktori yang sama dengan dnstap_aggregates (ditulis
+    cegatan-dnstap-collector tiap 30 detik; arsip 7 hari terakhir).
+    today = hari ini saja (WIB); 7d = jumlah 7 hari terakhir (hari ini
+    + 6 arsip). Mengembalikan {"range", "date", "total", "domains":
+    [{"domain", "count", "pct"}], "note"} — domains terurut count desc,
+    lalu nama asc (top 20). Bila file harian belum ada (collector versi
+    lama / belum ada data), domains kosong + note penjelasan."""
+    today = datetime.now(timezone(timedelta(hours=7))).strftime("%Y-%m-%d")
+    agg_path = config.get("paths", "dnstap_aggregates",
+                          "/var/lib/cegatan/dnstap/aggregates.json")
+    base_dir = os.path.dirname(agg_path) or "/var/lib/cegatan/dnstap"
+    merged = {}
+    files_read = 0
+    if range_key == "7d":
+        base_date = datetime.now(timezone(timedelta(hours=7))).date()
+        for back in range(7):
+            day = (base_date - timedelta(days=back)).strftime("%Y-%m-%d")
+            if back == 0:
+                domains, date = _read_daily_blocked_file(
+                    os.path.join(base_dir, "blocked-daily.json"))
+                if date != day:
+                    domains = {}
+            else:
+                domains, _d = _read_daily_blocked_file(
+                    os.path.join(base_dir, "blocked-%s.json" % day))
+            if domains:
+                files_read += 1
+            for name, count in domains.items():
+                merged[name] = merged.get(name, 0) + count
+    else:
+        domains, date = _read_daily_blocked_file(
+            os.path.join(base_dir, "blocked-daily.json"))
+        if date == today:
+            merged = domains
+            files_read = 1
+    total = sum(merged.values())
+    ranked = sorted(merged.items(), key=lambda kv: (-kv[1], kv[0]))[:20]
+    domains_out = [{"domain": name, "count": count,
+                    "pct": (round(count / total * 100, 1)
+                            if total else 0.0)}
+                   for name, count in ranked]
+    note = None
+    if files_read == 0:
+        note = ("belum ada hitungan harian — collector dnstap belum "
+                "menulis blocked-daily.json (pastikan "
+                "cegatan-dnstap-collector versi terbaru jalan)")
+    return {"range": range_key, "date": today, "total": total,
+            "domains": domains_out, "note": note}
+
+
 def read_sync_status(config):
     """Baca status sync slave Kominfo dari sync-status.json yang ditulis
     relay host (default /var/lib/cegatan/sync-status.json).
@@ -1205,6 +1283,26 @@ class API:
                     "kini_blokir": 0.0, "rata_blokir": 0.0,
                     "puncak_blokir": 0.0}
         return 200, data, None
+
+    def top_blocked(self, user, query):
+        """Domain terblokir terbanyak dengan JUMLAH per domain.
+
+        GET /api/v1/top-blocked?range=today|7d (default today).
+        today = hitungan hari ini (WIB) dari blocked-daily.json yang
+        ditulis cegatan-dnstap-collector; 7d = jumlah 7 file harian
+        terakhir (hari ini + 6 arsip). Kembalikan list terurut desc
+        (top 20) + total + tanggal. Bila collector belum menulis file
+        harian (versi lama / belum ada data), list kosong + note.
+        """
+        self._need_login(user)
+        try:
+            range_key = (query.get("range", ["today"])[0] or "today")
+        except (AttributeError, TypeError, IndexError):
+            range_key = "today"
+        range_key = str(range_key).strip().lower()
+        if range_key not in ("today", "7d"):
+            range_key = "today"
+        return 200, read_top_blocked(self.config, range_key), None
 
     def stats_dns(self, user, query):
         self._need_login(user)
@@ -2832,6 +2930,8 @@ def dispatch(api, method, segments, query, body, user, token, ip,
             return api.live(user)
         if segments == ["qps-history"] and method == "GET":
             return api.qps_history_range(user, query)
+        if segments == ["top-blocked"] and method == "GET":
+            return api.top_blocked(user, query)
         if segments == ["stats", "dns"] and method == "GET":
             return api.stats_dns(user, query)
         if segments == ["metrics-status"] and method == "GET":
