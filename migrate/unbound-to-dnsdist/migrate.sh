@@ -1,6 +1,6 @@
 #!/bin/bash
 # migrate.sh -- Migrasi Unbound-full -> dnsdist (port 53) + Unbound 127.0.0.1:5353
-# Mesin: vm-dnstrust-ng-lntr (103.50.129.20:7857)
+# Mesin: <HOSTNAME-MESIN> (<IP-PUBLIK-MESIN>:<PORT-SSH>)
 # JALANKAN SEBAGAI ROOT, DI MESIN. Idempotent + fail-fast.
 # JANGAN jalankan tanpa membaca migrate/unbound-to-dnsdist/README.md dulu.
 #
@@ -25,7 +25,7 @@ die() { echo "[migrate] FATAL: $*" >&2; exit 1; }
 
 # ------------------------------------------------------------------ (0) root
 [ "$(id -u)" -eq 0 ] || die "jalankan sebagai root"
-log "migrasi Unbound-full -> dnsdist + Unbound 5353 (vm-dnstrust-ng-lntr)"
+log "migrasi Unbound-full -> dnsdist + Unbound 5353 (<HOSTNAME-MESIN>)"
 
 # ------------------------------------------------------- (1) prasyarat
 log "(1/7) cek prasyarat..."
@@ -119,9 +119,9 @@ done
 install -m 644 "$SRC_DIR/dnsdist.conf" "$DNSDIST_CONF"
 # ACL: default-deny dari jaringan mesin ini (lihat README bagian ACL).
 cat > /etc/dnsdist/acl.conf <<'EOF'
--- ACL migrasi vm-dnstrust-ng-lntr (ditulis migrate.sh).
+-- ACL migrasi <HOSTNAME-MESIN> (ditulis migrate.sh).
 -- Default-deny: hanya jaringan ini yang boleh bertanya.
--- Bila ada klien internet publik via NAT 103.50.129.20, tambahkan
+-- Bila ada klien internet publik via NAT <IP-PUBLIK-MESIN>, tambahkan
 -- prefix pelanggan / 0.0.0.0/0 di sini SETELAH migrasi (lihat README).
 addACL("127.0.0.1/32")
 addACL("10.1.216.248/30")

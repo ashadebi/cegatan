@@ -1,6 +1,6 @@
 #!/bin/bash
 # rollback.sh -- Kembalikan migrasi ke kondisi semula (Unbound-full port 53).
-# Mesin: vm-dnstrust-ng-lntr (103.50.129.20:7857)
+# Mesin: <HOSTNAME-MESIN> (<IP-PUBLIK-MESIN>:<PORT-SSH>)
 # JALANKAN SEBAGAI ROOT, DI MESIN. Idempotent + fail-fast.
 #
 # Yang dilakukan:

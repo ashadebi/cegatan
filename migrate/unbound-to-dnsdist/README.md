@@ -1,7 +1,7 @@
-# Migrasi Unbound-full → dnsdist + Unbound (vm-dnstrust-ng-lntr)
+# Migrasi Unbound-full → dnsdist + Unbound (<HOSTNAME-MESIN>)
 
-Migrasi metode filtering DNS di mesin **vm-dnstrust-ng-lntr**
-(`103.50.129.20:7857`) dari Unbound custom (zetdns fork) yang menjadi
+Migrasi metode filtering DNS di mesin **<HOSTNAME-MESIN>**
+(`<IP-PUBLIK-MESIN>:<PORT-SSH>`) dari Unbound custom (zetdns fork) yang menjadi
 satu-satunya resolver di port 53, menjadi arsitektur Cegatan:
 **dnsdist di depan (port 53) + Unbound di belakang (127.0.0.1:5353)**.
 
@@ -78,7 +78,7 @@ Unbound saat ini `access-control 0.0.0.0/0 allow_setrd` (terbuka).
 - `172.16.0.0/12`, `192.168.0.0/16` (privat, termasuk Docker)
 
 **Yang belum diputuskan:** apakah ada klien DNS dari internet publik
-(melalui NAT `103.50.129.20`) yang harus tetap bisa bertanya. Bila ada,
+(melalui NAT `<IP-PUBLIK-MESIN>`) yang harus tetap bisa bertanya. Bila ada,
 tambahkan prefix pelanggan / `0.0.0.0/0` ke `/etc/dnsdist/acl.conf`
 SETELAH migrasi (dengan catatan: resolver terbuka = risiko amplifikasi
 DNS). Lihat bagian "Hal yang belum diputuskan" di bawah.
@@ -100,7 +100,7 @@ DNS). Lihat bagian "Hal yang belum diputuskan" di bawah.
 ls /root/cegatan-mig-backup-20261207/BACKUP-MANIFEST.txt
 
 # 2. Salin direktori ini ke mesin (atau jalankan dari repo):
-scp -r migrate/unbound-to-dnsdist root@103.50.129.20:/root/ -P 7857
+scp -r migrate/unbound-to-dnsdist root@<IP-PUBLIK-MESIN>:/root/ -P <PORT-SSH>
 
 # 3. Jalankan (sebagai root, di mesin):
 bash /root/unbound-to-dnsdist/migrate.sh
@@ -136,7 +136,7 @@ filter kembali MATI seperti sebelum migrasi (perilaku semula).
    Bila ia adalah sinkhole, forward ke sana untuk domain lolos akan
    salah. Perlu konfirmasi sebelum migrasi.
 2. **ACL publik** — apakah klien internet publik (via NAT
-   `103.50.129.20`) harus tetap bisa bertanya? Lihat bagian ACL.
+   `<IP-PUBLIK-MESIN>`) harus tetap bisa bertanya? Lihat bagian ACL.
 3. **Sinkhole `10.1.1.230` dipertahankan?** — target saat ini dari
    `lamanlabuh.conf`. Bila halaman labuh sudah pindah / tidak ada,
    ganti target di `/etc/dnsdist/sinkhole-target` setelah migrasi.
