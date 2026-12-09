@@ -1,0 +1,12 @@
+# cegatan-prune-sync-runs.timer -- prune arsip run sync tiap minggu
+
+[Unit]
+Description=Cegatan prune arsip run sync (mingguan)
+
+[Timer]
+OnCalendar=weekly
+Persistent=true
+Unit=cegatan-prune-sync-runs.service
+
+[Install]
+WantedBy=timers.target

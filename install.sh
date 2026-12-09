@@ -5,6 +5,11 @@
 #   dnsdist (port 53, blacklist CDB) -> Unbound (rekursor 127.0.0.1:5353)
 #   + BIRD2 (penampung route blackhole RTBH, export BGP pasif)
 #   + dashboard web + sync berkala (Kominfo / domains_isp / custom / RTBH)
+#   + manajemen log WAJIB: logrotate, batas journal 1G, prune sync-runs
+#     (tanpa ini /var/log/bird.log, /var/log/cegatan/*.log dan journal
+#     tumbuh tanpa batas -- lihat configs/logrotate-cegatan)
+#   + timezone host WAJIB Asia/Jakarta (WIB, GMT+7) -- aturan tetap user
+#     untuk semua server/aplikasi; di-set di awal sebelum service log jalan
 #
 # CARA PAKAI (sebagai root, dari root repo cegatan-appliance):
 #   ./install.sh
@@ -293,12 +298,27 @@ if command -v ss >/dev/null 2>&1; then
     fi
 fi
 
+# ------------------------------------------------------------- timezone
+# WAJIB (aturan tetap user): timezone host Asia/Jakarta (WIB, GMT+7)
+# untuk semua server/aplikasi. Harus di awal -- SEBELUM service yang
+# menulis log berbasis waktu (dashboard, collector, sync) di-start,
+# supaya timestamp log konsisten WIB sejak awal. Idempotent: jalan 2x
+# tidak masalah (set ke nilai yang sama = no-op).
+msg "== Timezone host -> Asia/Jakarta (WIB) =="
+command -v timedatectl >/dev/null 2>&1 \
+    || die "timedatectl tidak tersedia -- tidak bisa set timezone Asia/Jakarta, instalasi dihentikan"
+timedatectl set-timezone Asia/Jakarta \
+    || die "timedatectl set-timezone Asia/Jakarta gagal -- periksa systemd/timedatectl"
+[ "$(timedatectl show -p Timezone --value 2>/dev/null)" = "Asia/Jakarta" ] \
+    || die "verifikasi timezone gagal -- timedatectl masih bukan Asia/Jakarta"
+ok "timezone host: Asia/Jakarta (WIB)"
+
 # ------------------------------------------------------------------ paket
 msg "== apt update + install paket =="
 export DEBIAN_FRONTEND=noninteractive
 apt-get update || die "apt-get update gagal -- periksa koneksi internet dan /etc/apt/sources.list"
 apt-get install -y dnsdist unbound bird2 python3 tinycdb dnsutils curl \
-    ca-certificates sudo unbound-anchor iproute2 openssh-client \
+    ca-certificates sudo unbound-anchor iproute2 openssh-client logrotate \
     || die "apt-get install gagal"
 # prometheus-node-exporter: opsional (metrik mesin); gagal = lanjut.
 if ! apt-get install -y prometheus-node-exporter 2>/dev/null; then
@@ -481,7 +501,8 @@ for u in cegatan-dashboard.service cegatan-sync-kominfo.service \
          cegatan-sync-domains-isp.service \
          cegatan-sync-domains-isp.timer cegatan-rtbh-merge.service \
          cegatan-rtbh-merge.timer cegatan-sync-custom.service \
-         cegatan-sync-custom.timer; do
+         cegatan-sync-custom.timer cegatan-prune-sync-runs.service \
+         cegatan-prune-sync-runs.timer; do
     [ -f "$SCRIPT_DIR/systemd/$u" ] || die "systemd/$u hilang di repo"
     cp "$SCRIPT_DIR/systemd/$u" "/etc/systemd/system/$u"
     chmod 644 "/etc/systemd/system/$u"
@@ -524,6 +545,44 @@ chmod 644 /etc/systemd/system/dnsdist.service.d/cegatan.conf
     || ip address show dev lo | grep -q '192\.0\.2\.1/32' \
     || warn "gagal memasang 192.0.2.1/32 di lo -- periksa manual (ip address add 192.0.2.1/32 dev lo)"
 ok "unit systemd ter-deploy"
+
+# ------------------------------------------- manajemen log (WAJIB, 2026-12-09)
+# Logrotate + batas journal + prune sync-runs adalah bagian WAJIB instalasi
+# (bukan langkah opsional, bukan flag): tanpa ini /var/log/bird.log,
+# /var/log/cegatan/*.log dan journal systemd tumbuh tanpa batas.
+#   * logrotate: configs/logrotate-cegatan -> /etc/logrotate.d/cegatan
+#   * journal: drop-in SystemMaxUse=1G + restart journald + vacuum awal
+#   * prune: timer mingguan cegatan-prune-sync-runs (unit sudah di-deploy
+#     di loop systemd di atas; di sini hanya di-enable).
+# Idempotent: file yang sudah ada ditimpa dengan isi repo yang sama;
+# restart journald aman (tidak me-restart service lain); vacuum hanya
+# menghapus journal arsip TERLAMA sampai di bawah 1G.
+msg "== Manajemen log (logrotate + batas journal + prune sync-runs) =="
+command -v logrotate >/dev/null 2>&1 \
+    || die "logrotate tidak terpasang (harus ikut di apt install) -- instalasi dihentikan, JANGAN lanjut tanpa logrotate"
+[ -f "$SCRIPT_DIR/configs/logrotate-cegatan" ] \
+    || die "configs/logrotate-cegatan hilang di repo"
+cp "$SCRIPT_DIR/configs/logrotate-cegatan" /etc/logrotate.d/cegatan
+chmod 644 /etc/logrotate.d/cegatan
+logrotate -d /etc/logrotate.d/cegatan >/dev/null 2>&1 \
+    || die "logrotate -d /etc/logrotate.d/cegatan gagal -- periksa config"
+[ -f "$SCRIPT_DIR/configs/journald-cegatan.conf" ] \
+    || die "configs/journald-cegatan.conf hilang di repo"
+mkdir -p /etc/systemd/journald.conf.d
+cp "$SCRIPT_DIR/configs/journald-cegatan.conf" /etc/systemd/journald.conf.d/cegatan.conf
+chmod 644 /etc/systemd/journald.conf.d/cegatan.conf
+# daemon-reload WAJIB di sini (bukan cuma di akhir installer): unit prune
+# baru disalin di loop systemd di atas, dan systemd belum mengenalnya
+# sebelum reload -- `enable --now` tanpa reload akan gagal.
+systemctl daemon-reload \
+    || die "systemctl daemon-reload gagal (manajemen log)"
+systemctl restart systemd-journald \
+    || die "restart systemd-journald gagal"
+journalctl --vacuum-size=1G >/dev/null 2>&1 \
+    || warn "journalctl --vacuum-size=1G gagal -- journal tetap di atas 1G, periksa manual"
+systemctl enable --now cegatan-prune-sync-runs.timer \
+    || die "enable cegatan-prune-sync-runs.timer gagal"
+ok "manajemen log terpasang (logrotate + journal max 1G + prune sync-runs mingguan)"
 
 # ----------------------------------------------------------- file-file awal
 msg "== File awal (ACL, whitelist, sumber RTBH, manifest) =="

@@ -1,0 +1,18 @@
+# cegatan-prune-sync-runs.service -- hapus arsip run sync >30 hari
+#
+# /var/lib/cegatan/sync-runs berisi 1 file JSON per run sync/merge
+# (tiap jam + tiap merge) dan tidak pernah diprune -> file menumpuk
+# tanpa batas. Dijalankan timer mingguan (cegatan-prune-sync-runs.timer).
+# Simpan 30 hari; file yang lebih baru tidak disentuh. Bila direktori
+# belum ada, service selesai diam-diam (bukan error).
+
+[Unit]
+Description=Cegatan prune arsip run sync (>30 hari)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/bin/sh -c 'test -d /var/lib/cegatan/sync-runs && find /var/lib/cegatan/sync-runs -type f -mtime +30 -delete'
+StandardOutput=journal
+StandardError=journal

@@ -1,0 +1,36 @@
+# logrotate-cegatan -- rotasi log Cegatan
+# (dipasang install.sh ke /etc/logrotate.d/cegatan; WAJIB saat instalasi pertama)
+#
+# /var/log/cegatan/*.log ditulis script sync/merge (buka-tulis-tutup tiap run,
+# bukan daemon yang memegang file) -> rotasi biasa, tanpa copytruncate.
+# /var/log/bird.log dipegang daemon BIRD terus -> copytruncate (JANGAN restart
+# BIRD hanya untuk rotasi log). missingok di keduanya: bird.log tidak selalu
+# ada (BIRD bisa log ke journal), dan file cegatan baru muncul setelah run pertama.
+# Direktori /var/log/cegatan milik cegatan:cegatan -> wajib `su cegatan cegatan`,
+# kalau tidak logrotate 3.21 menolak ("parent directory has insecure permissions").
+# `create` ditulis eksplisit (jangan andalkan default global /etc/logrotate.conf):
+# tanpa ini file .log baru TIDAK dibuat setelah rotasi bila config dijalankan
+# langsung (`logrotate -f /etc/logrotate.d/cegatan`) -- terbukti 2026-12-09.
+
+/var/log/cegatan/*.log {
+    su cegatan cegatan
+    create 0644 cegatan cegatan
+    weekly
+    rotate 8
+    compress
+    delaycompress
+    missingok
+    notifempty
+    dateext
+}
+
+/var/log/bird.log {
+    weekly
+    rotate 8
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    dateext
+}
