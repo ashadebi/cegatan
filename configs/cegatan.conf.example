@@ -50,6 +50,44 @@ dnstap_aggregates = /var/lib/cegatan/dnstap/aggregates.json
 # blocked-daily.json + arsip blocked-YYYY-MM-DD.json ditulis collector
 # ke DIREKTORI YANG SAMA dengan aggregates.json (tidak ada kunci config
 # terpisah); dashboard membacanya dari sana.
+# Hitungan harian klien (untuk /api/v1/top-clients) + log query (untuk
+# /api/v1/query-log) ditulis collector ke direktori yang sama:
+# clients-daily.json (+ arsip clients-YYYY-MM-DD.json) dan
+# query-log.jsonl (maks ~50.000 baris).
+# Blokir kustom cepat (Fitur 5): 1 domain/baris, ditulis dashboard via
+# UI "Daftar Kustom", dibaca dnsdist sebagai SuffixMatchNode SETELAH
+# whitelist dan SEBELUM lookup CDB — berlaku setelah restart dnsdist,
+# TANPA rebuild CDB. File mode 644; direktori /var/lib/dnsdist butuh
+# group cegatan + g+w supaya dashboard (user cegatan) bisa menulis.
+custom_block = /var/lib/dnsdist/custom-block.txt
+# Token peer (Fitur 1): /etc/cegatan/peer-token (mode 640 root:cegatan —
+# HARUS bisa dibaca user cegatan, karena dashboard yang membacanya untuk
+# menjawab /api/v1/peer-status). Isi: satu baris token acak
+# (openssl rand -hex 16). JANGAN masuk repo/GitHub.
+peer_token = /etc/cegatan/peer-token
+# Daftar peer (Fitur 1, HANYA mesin utama): /etc/cegatan/peers.conf
+# (mode 640 root:cegatan). Format INI, satu section per peer:
+#   [peer1]
+#   name = <label-peer>
+#   url = http://<IP-MANAJEMEN>:8081
+#   token = <token peer mesin itu>
+# JANGAN masuk repo/GitHub (berisi token + alamat mesin).
+peers_conf = /etc/cegatan/peers.conf
+# Interface bot Telegram (menu Telegram, di tiap mesin):
+# telegram.conf berisi bot_token + chat_id + serial_stale_hours +
+# on/off per jenis alert (alert_sync/alert_serial/alert_dnstap/
+# alert_services/alert_peers). HARUS mode 640 root:cegatan supaya
+# dashboard (user cegatan) bisa membaca/menulisnya dari UI; 600
+# root-only membuat menu Telegram tidak bisa menampilkan config.
+# JANGAN masuk repo/GitHub (berisi token bot). Script alert-check.py
+# membaca ulang file ini tiap run, jadi perubahan dari UI langsung
+# berlaku di run timer berikutnya tanpa restart.
+telegram_conf = /etc/cegatan/telegram.conf
+# State alert (ditulis alert-check.py tiap run): masalah aktif +
+# pelacakan serial. Dibaca menu Telegram + bot Telegram.
+alerts_state = /var/lib/cegatan/alerts-state.json
+# Script pemeriksa + pengirim alert (dipanggil tombol Pesan Uji di UI).
+alert_check_script = /opt/cegatan/scripts/alert-check.py
 # SATU file efektif: tidak ada lagi CDB custom terpisah. Semua domain
 # (Kominfo + custom) digabung merge-blacklist.sh ke cdb_main.
 # lists_dir: daftar domain per sumber (satu file per sumber) --
@@ -267,3 +305,20 @@ target = lamanlabuh.aduankonten.id
 mode = cname
 updated_at =
 updated_by =
+
+# -------------------------------------------------------------- telegram
+# Alert Telegram (Fitur 2, sentral di mesin UTAMA): config TERPISAH di
+# /etc/cegatan/telegram.conf (mode 600, root-only) — BUKAN di file ini,
+# karena berisi token bot. Format INI:
+#   [telegram]
+#   bot_token = <token bot Telegram>
+#   chat_id = <id chat tujuan>
+#   serial_stale_hours = 2   (opsional; ambang "serial tidak maju")
+# Script: /opt/cegatan/scripts/alert-check.py, timer tiap 5 menit
+# (systemd/cegatan-alert-check.{service,timer}). Alert HANYA saat
+# transisi (masalah muncul / pulih); state di
+# /var/lib/cegatan/alerts-state.json. Tanpa token/chat_id, checker tetap
+# jalan (exit 0) tapi hanya mencatat ke log. CATATAN: serial Kominfo
+# hanya naik beberapa kali sehari, jadi ambang default 2 jam bisa
+# berisik — naikkan serial_stale_hours bila alert serial terlalu sering.
+# JANGAN masukkan token/chat_id ke repo/GitHub.

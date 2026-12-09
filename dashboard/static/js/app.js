@@ -26,18 +26,22 @@
 
   var MENUS = [
     { id: 'ringkasan', label: 'Ringkasan', section: 'Monitor' },
+    { id: 'semua-mesin', label: 'Semua Mesin', section: 'Monitor' },
     { id: 'live', label: 'Live Monitor', section: 'Monitor' },
     { id: 'stats', label: 'Statistik DNS', section: 'Monitor' },
+    { id: 'query-log', label: 'Log Query', section: 'Monitor' },
     { id: 'acl', label: 'Klien & ACL', section: 'Kelola' },
     { id: 'blacklist', label: 'Blacklist', section: 'Kelola' },
     { id: 'blacklist-custom', label: 'Blacklist Custom', section: 'Kelola' },
     { id: 'whitelist', label: 'Whitelist', section: 'Kelola' },
+    { id: 'daftar-kustom', label: 'Daftar Kustom', section: 'Kelola' },
     { id: 'rtbh', label: 'RTBH', section: 'Kelola' },
     { id: 'metrics', label: 'Metrik & Prometheus', section: 'Sistem' },
     { id: 'dnstest', label: 'Uji DNS', section: 'Sistem' },
     { id: 'logs', label: 'Log & Audit', section: 'Sistem' },
     { id: 'system', label: 'Sistem', section: 'Sistem' },
-    { id: 'settings', label: 'Pengaturan', section: 'Sistem' }
+    { id: 'settings', label: 'Pengaturan', section: 'Sistem' },
+    { id: 'telegram', label: 'Telegram', section: 'Sistem' }
   ];
 
   /* ---------------- Util tampilan ---------------- */
@@ -201,7 +205,8 @@
         '<dt>Route terpasang</dt><dd class="num">' + A.fmtNum(A.pick(bgp, ['rtbh_routes', 'routes', 'prefix_count', 'jumlah_route'], A.pick(o, ['rtbh_routes']))) + '</dd>' +
         '<dt>Peer</dt><dd>' + A.esc(bgpPeer || '—') + '</dd>' +
         '</dl></div>' +
-        '<div class="card" style="margin-top:16px"><h2>Domain Terblokir Terbanyak (Hari Ini)</h2><div id="top-blocked-today"><p class="muted">Memuat…</p></div></div>';
+        '<div class="card" style="margin-top:16px"><h2>Domain Terblokir Terbanyak (Hari Ini)</h2><div id="top-blocked-today"><p class="muted">Memuat…</p></div></div>' +
+        '<div class="card" style="margin-top:16px"><h2>Klien Teratas (Hari Ini)</h2><div id="top-clients-today"><p class="muted">Memuat…</p></div></div>';
       // Top 5 domain terblokir hari ini (dengan jumlah) — dari hitungan
       // harian dnstap (/top-blocked), bukan jendela 60 menit.
       var tbBox = document.getElementById('top-blocked-today');
@@ -222,6 +227,29 @@
         }).catch(function () {
           if (!stillOn('ringkasan')) return;
           tbBox.innerHTML = '<div class="empty">Tidak dapat memuat data.</div>';
+        });
+      }
+      // Top 5 klien hari ini (total query + terblokir) — dari hitungan
+      // harian dnstap (/top-clients), bukan jendela 60 menit.
+      var tcBox = document.getElementById('top-clients-today');
+      if (tcBox) {
+        A.get('/top-clients?range=today').then(function (tc) {
+          if (!stillOn('ringkasan')) return;
+          var rows = A.asArray(tc.by_total || []).slice(0, 5);
+          if (!rows.length) {
+            tcBox.innerHTML = '<div class="empty">' + A.esc(tc.note || 'Belum ada data klien hari ini.') + '</div>';
+            return;
+          }
+          tcBox.innerHTML = rows.map(function (r) {
+            var name = A.pick(r, ['client', 'ip', 'klien'], '—');
+            var tot = Number(A.pick(r, ['total'], 0)) || 0;
+            var blk = Number(A.pick(r, ['blocked'], 0)) || 0;
+            return '<div style="display:flex;justify-content:space-between;gap:8px;font-size:13px;padding:4px 0;border-bottom:1px solid var(--border)">' +
+              '<span class="mono">' + A.esc(name) + '</span><span class="num">' + A.fmtNum(tot) + ' query · <b>' + A.fmtNum(blk) + '</b> terblokir</span></div>';
+          }).join('') + '<p class="muted">Total query hari ini: <b class="num">' + A.fmtNum(tc.total) + '</b> — lihat tabel lengkap di Statistik DNS.</p>';
+        }).catch(function () {
+          if (!stillOn('ringkasan')) return;
+          tcBox.innerHTML = '<div class="empty">Tidak dapat memuat data.</div>';
         });
       }
     }).catch(function (err) { showError(err, viewEl); });
@@ -450,6 +478,12 @@
         '<button class="btn btn-sm" data-tb-range="7d">7 hari</button>' +
         '</div><div id="top-blocked-table"><p class="muted">Memuat…</p></div>' +
         '<p class="muted">Hitungan kumulatif per domain dari log per query (dnstap): berapa kali tiap domain ditanya DAN terblokir — mis. xvideos.com 123, pornhub.com 98. Hari ini = sejak awal hari WIB; 7 hari = dijumlahkan 7 hari terakhir. Bila collector belum menulis hitungan harian, tabel kosong.</p></div>' +
+        '<div class="card"><h2>Klien Teratas</h2>' +
+        '<div style="margin-bottom:8px">' +
+        '<button class="btn btn-sm" data-tc-range="today">Hari ini</button> ' +
+        '<button class="btn btn-sm" data-tc-range="7d">7 hari</button>' +
+        '</div><div id="top-clients-table"><p class="muted">Memuat…</p></div>' +
+        '<p class="muted">Hitungan per IP klien dari log per query (dnstap): total query + yang terblokir, diurutkan total terbanyak. Hari ini = sejak awal hari WIB; 7 hari = dijumlahkan 7 hari terakhir. Bila collector belum menulis hitungan harian, tabel kosong.</p></div>' +
         '</div>';
       var rc = document.getElementById('chart-rcodes');
       if (rc && rcodePairs.length) C.bars(rc, rcodePairs);
@@ -495,6 +529,49 @@
       });
       markTbRange();
       loadTopBlocked();
+      // Tabel klien teratas (hitungan harian, /top-clients).
+      var tcRange = 'today';
+      var tcBox2 = document.getElementById('top-clients-table');
+      function loadTopClients() {
+        if (!tcBox2) return;
+        A.get('/top-clients?range=' + tcRange).then(function (tc) {
+          if (!stillOn('stats')) return;
+          var rows = A.asArray(tc.by_total || []);
+          var total = Number(tc.total || 0);
+          if (!rows.length) {
+            tcBox2.innerHTML = '<div class="empty">' + A.esc(tc.note || 'Belum ada data klien pada rentang ini.') + '</div>';
+            return;
+          }
+          tcBox2.innerHTML = '<div class="table-wrap"><table class="tbl"><thead><tr><th>#</th><th>Klien</th><th>Total Query</th><th>Terblokir</th><th>% Terblokir</th></tr></thead><tbody>' +
+            rows.map(function (r, i) {
+              var name = A.pick(r, ['client', 'ip', 'klien'], '—');
+              var tot = Number(A.pick(r, ['total'], 0)) || 0;
+              var blk = Number(A.pick(r, ['blocked'], 0)) || 0;
+              var pct = tot ? (blk / tot * 100) : 0;
+              return '<tr><td class="num">' + (i + 1) + '</td><td class="mono">' + A.esc(name) + '</td><td class="num">' + A.fmtNum(tot) + '</td><td class="num">' + A.fmtNum(blk) + '</td><td class="num">' + pct.toFixed(1).replace('.', ',') + ' %</td></tr>';
+            }).join('') + '</tbody></table></div>' +
+            '<p class="muted">Total query ' + (tcRange === '7d' ? '7 hari terakhir' : 'hari ini') + ': <b class="num">' + A.fmtNum(total) + '</b></p>';
+        }).catch(function (err) {
+          if (!stillOn('stats')) return;
+          tcBox2.innerHTML = '<div class="empty">' + A.esc(err.message || 'Gagal memuat.') + '</div>';
+        });
+      }
+      var tcBtns = viewEl.querySelectorAll('[data-tc-range]');
+      function markTcRange() {
+        tcBtns.forEach(function (b) {
+          var on = b.getAttribute('data-tc-range') === tcRange;
+          b.className = 'btn btn-sm' + (on ? ' btn-accent' : ' btn-secondary');
+        });
+      }
+      tcBtns.forEach(function (b) {
+        b.addEventListener('click', function () {
+          tcRange = b.getAttribute('data-tc-range');
+          markTcRange();
+          loadTopClients();
+        });
+      });
+      markTcRange();
+      loadTopClients();
     }).catch(function (err) { showError(err, viewEl); });
   }
 
@@ -1154,6 +1231,9 @@
         var answer = A.pick(o, ['answer', 'jawaban']);
         var answers = A.asArray(o.answers || o.jawaban_list || []);
         var source = A.pick(o, ['source', 'sumber']);
+        // Alasan keputusan efektif (urutan aturan dnsdist.conf):
+        // "whitelist" | "blokir kustom" | "cdb" | "lolos".
+        var reason = A.pick(o, ['reason', 'alasan_keputusan']);
         var rcode = A.pick(o, ['rcode', 'kode_respons']);
         var latency = A.pick(o, ['latency_ms', 'waktu_ms']);
         // Tampilkan SEMUA baris jawaban dig (respons dnsdist) -- user
@@ -1167,7 +1247,7 @@
           answerHtml = '—';
         }
         resEl.innerHTML = '<div class="alert ' + (blocked ? 'alert-warn' : 'alert-ok') + '"><strong>' + A.esc(domain) + ' ' +
-          (blocked ? 'TERBLOKIR' : 'tidak terblokir') + '</strong>' + (source ? ' — sumber: ' + A.esc(source) : '') + '</div>' +
+          (blocked ? 'TERBLOKIR' : 'tidak terblokir') + '</strong>' + (reason ? ' — alasan: ' + A.esc(reason) : '') + (source ? ' — sumber: ' + A.esc(source) : '') + '</div>' +
           '<dl class="kv"><dt>Jawaban (respons dnsdist)</dt><dd class="mono">' + answerHtml + '</dd>' +
           '<dt>Kode respons</dt><dd>' + A.esc(rcode || '—') + '</dd>' +
           '<dt>Waktu jawab</dt><dd class="num">' + A.esc(latency === undefined || latency === null || latency === '' ? '—' : latency) + ' ms</dd></dl>';
@@ -1449,13 +1529,278 @@
       });
   }
 
+  /* ---------------- Fitur 1. Semua Mesin (dashboard gabungan) ---------------- */
+  // Hanya bermakna di mesin UTAMA (punya /etc/cegatan/peers.conf); di
+  // mesin lain /peers hanya mengembalikan entri lokal. Data di-cache
+  // 60 detik di server; peer offline ditandai, bukan gagal total.
+  function renderSemuaMesin() {
+    titleEl.textContent = 'Semua Mesin';
+    viewEl.innerHTML = '<div class="card"><p class="muted">Memuat status semua mesin…</p></div>';
+    A.get('/peers').then(function (d) {
+      if (!stillOn('semua-mesin')) return;
+      var peers = A.asArray(d.peers || []);
+      if (!peers.length) {
+        viewEl.innerHTML = '<div class="card"><p class="muted">Belum ada data mesin.</p></div>';
+        return;
+      }
+      function svcRow(name, v) {
+        return '<tr><td>' + name + '</td><td>' + svcBadge(v) + '</td></tr>';
+      }
+      var cards = peers.map(function (p) {
+        var svc = A.asObject(p.services || {});
+        var online = p.online !== false;
+        var link = (!p.local && p.url) ? '<p style="margin-top:10px"><a class="btn btn-secondary btn-sm" href="' + A.esc(p.url) + '" target="_blank" rel="noopener">Buka dashboard mesin</a></p>' : '<p class="muted" style="margin-top:10px">Mesin ini (dashboard yang sedang dibuka).</p>';
+        return '<div class="card"><h2>' + A.esc(p.name || p.id || '—') + ' ' + (online ? badge('Online', 'ok') : badge('Offline', 'danger')) + '</h2>' +
+          '<dl class="kv">' +
+          '<dt>Serial Kominfo</dt><dd class="mono">' + A.esc(p.serial === undefined || p.serial === null ? '—' : p.serial) + '</dd>' +
+          '<dt>Record CDB</dt><dd class="num">' + A.fmtNum(p.records) + '</dd>' +
+          '<dt>QPS saat ini</dt><dd class="num">' + A.fmtQps(p.qps) + '</dd>' +
+          '<dt>Terblokir hari ini</dt><dd class="num">' + A.fmtNum(p.blocked_today) + '</dd>' +
+          '<dt>Sync terakhir</dt><dd>' + A.esc(A.fmtWIB(p.last_sync_at)) + ' (' + A.esc(p.last_sync_status || '—') + ')</dd>' +
+          (p.error ? '<dt>Keterangan</dt><dd>' + A.esc(p.error) + '</dd>' : '') +
+          '</dl>' +
+          (online ? '<div class="table-wrap"><table class="tbl"><tbody>' +
+            svcRow('dnsdist', svc.dnsdist) + svcRow('Unbound', svc.unbound) +
+            svcRow('BIRD2', A.pick(svc, ['bird2', 'bird'])) + svcRow('Dashboard', svc.dashboard) +
+            '</tbody></table></div>' : '') +
+          link + '</div>';
+      }).join('');
+      viewEl.innerHTML = '<div class="grid grid-3">' + cards + '</div>' +
+        '<p class="muted">Data peer di-poll server-side tiap 60 detik (cache); peer yang tak terjangkau ditandai Offline. Dashboard gabungan ini hanya ada di mesin utama.</p>';
+    }).catch(function (err) { showError(err, viewEl); });
+  }
+
+  /* ---------------- Fitur 4. Log Query ---------------- */
+  function renderQueryLog() {
+    titleEl.textContent = 'Log Query';
+    viewEl.innerHTML =
+      '<div class="card"><h2>Cari query terakhir</h2><p class="card-sub">Log per query dari collector dnstap (maks 50.000 baris terakhir, terbaru dulu). Filter domain = substring; klien = IP persis.</p>' +
+      '<form id="form-ql"><div class="form-row">' +
+      '<div class="field"><label>Domain (substring)</label><input type="text" name="domain" placeholder="contoh: pornhub"></div>' +
+      '<div class="field"><label>Klien (IP persis)</label><input type="text" name="client" placeholder="contoh: 10.0.0.5"></div>' +
+      '<div class="field"><label>Status</label><select name="blocked"><option value="">Semua</option><option value="true">Terblokir</option><option value="false">Lolos</option></select></div>' +
+      '<div class="field"><label>Limit</label><select name="limit"><option>50</option><option selected>100</option><option>200</option><option>500</option></select></div>' +
+      '</div><button class="btn" type="submit">Cari</button></form><div id="ql-result" style="margin-top:14px"><p class="muted">Memuat 100 query terakhir…</p></div></div>';
+    function loadQl(qs) {
+      var resEl = document.getElementById('ql-result');
+      if (!resEl) return;
+      resEl.innerHTML = '<p class="muted">Mencari…</p>';
+      A.get('/query-log?' + qs).then(function (d) {
+        if (!stillOn('query-log')) return;
+        var rows = A.asArray(d.items || []);
+        if (d.note) {
+          resEl.innerHTML = '<div class="empty">' + A.esc(d.note) + '</div>';
+          return;
+        }
+        if (!rows.length) {
+          resEl.innerHTML = '<div class="empty">Tidak ada query yang cocok (dipindai ' + A.fmtNum(d.scanned) + ' baris dari ' + A.fmtNum(d.file_lines) + ').</div>';
+          return;
+        }
+        resEl.innerHTML = '<div class="table-wrap"><table class="tbl"><thead><tr><th>Waktu</th><th>Klien</th><th>Domain</th><th>Tipe</th><th>Status</th></tr></thead><tbody>' +
+          rows.map(function (r) {
+            var blk = A.pick(r, ['blocked']);
+            return '<tr><td>' + A.esc(A.fmtWIB(A.pick(r, ['ts']))) + '</td><td class="mono">' + A.esc(A.pick(r, ['client'], '—')) + '</td><td class="mono">' + A.esc(A.pick(r, ['domain'], '—')) + '</td><td>' + A.esc(A.pick(r, ['qtype'], '—')) + '</td><td>' + (blk ? badge('Terblokir', 'danger') : badge('Lolos', 'ok')) + '</td></tr>';
+          }).join('') + '</tbody></table></div>' +
+          '<p class="muted">Menampilkan ' + rows.length + ' dari ' + A.fmtNum(d.matched) + ' cocok (dipindai ' + A.fmtNum(d.scanned) + ' baris, file ' + A.fmtNum(d.file_lines) + ' baris, ' + A.fmtBytes(d.file_size) + ').</p>';
+      }).catch(function (e) {
+        if (!stillOn('query-log')) return;
+        resEl.innerHTML = '<div class="alert alert-err">' + A.esc(e.message) + '</div>';
+      });
+    }
+    bindForm('form-ql', function (fd) {
+      var qs = [];
+      var dom = String(fd.get('domain') || '').trim();
+      var cli = String(fd.get('client') || '').trim();
+      var blk = String(fd.get('blocked') || '').trim();
+      var lim = String(fd.get('limit') || '100').trim();
+      if (dom) qs.push('domain=' + encodeURIComponent(dom));
+      if (cli) qs.push('client=' + encodeURIComponent(cli));
+      if (blk) qs.push('blocked=' + encodeURIComponent(blk));
+      qs.push('limit=' + encodeURIComponent(lim));
+      loadQl(qs.join('&'));
+    });
+    loadQl('limit=100');
+  }
+
+  /* ---------------- Fitur 5. Daftar Kustom ---------------- */
+  // Dua tabel dalam satu halaman: whitelist (menang atas semua blokir)
+  // dan blokir kustom cepat (custom-block.txt, tanpa rebuild CDB).
+  function renderDaftarKustom() {
+    titleEl.textContent = 'Daftar Kustom';
+    viewEl.innerHTML = '<div class="card"><p class="muted">Memuat daftar kustom…</p></div>';
+    Promise.all([A.get('/whitelist'), A.get('/custom-block')]).then(function (res) {
+      if (!stillOn('daftar-kustom')) return;
+      var wlRows = A.asArray(res[0]);
+      var cb = A.asObject(res[1]);
+      var cbRows = A.asArray(cb.items || []);
+      var wlBody = wlRows.length ? wlRows.map(function (r) {
+        var id = A.pick(r, ['id']);
+        return '<tr><td class="mono">' + A.esc(A.pick(r, ['domain'])) + '</td><td>' + A.esc(A.pick(r, ['reason', 'alasan'], '—')) + '</td>' +
+          '<td><button class="btn btn-danger btn-sm" data-wl-del="' + A.esc(id) + '">Hapus</button></td></tr>';
+      }).join('') : emptyRow(3, 'Belum ada pengecualian whitelist.');
+      var cbBody = cbRows.length ? cbRows.map(function (dom) {
+        return '<tr><td class="mono">' + A.esc(dom) + '</td>' +
+          '<td><button class="btn btn-danger btn-sm" data-cb-del="' + A.esc(dom) + '">Hapus</button></td></tr>';
+      }).join('') : emptyRow(2, 'Belum ada domain di blokir kustom.');
+      viewEl.innerHTML =
+        '<div class="panel note">Whitelist selalu menang atas semua blokir. Blokir kustom cepat memakai file custom-block.txt + SuffixMatchNode dnsdist (dicek SETELAH whitelist, SEBELUM CDB) — berlaku setelah restart dnsdist, TANPA rebuild CDB 10 jt record. Perubahan di sini me-restart dnsdist otomatis.</div>' +
+        '<div class="card"><h2>Whitelist (' + wlRows.length + ')</h2><div class="table-wrap"><table class="tbl"><thead><tr><th>Domain</th><th>Alasan</th><th>Aksi</th></tr></thead><tbody>' +
+        wlBody + '</tbody></table></div>' +
+        '<form id="form-dk-wl" style="margin-top:12px"><div class="form-row">' +
+        '<div class="field"><label>Domain</label><input type="text" name="domain" placeholder="contoh: layanan-sah.example" required></div>' +
+        '<div class="field"><label>Alasan</label><input type="text" name="reason" placeholder="alasan pengecualian" required></div>' +
+        '</div><button class="btn" type="submit">Tambah ke whitelist</button></form>' +
+        '<p class="muted">Untuk masa berlaku (expires_at), kelola di menu Whitelist.</p></div>' +
+        '<div class="card"><h2>Blokir kustom cepat (' + cbRows.length + ')</h2><div class="table-wrap"><table class="tbl"><thead><tr><th>Domain</th><th>Aksi</th></tr></thead><tbody>' +
+        cbBody + '</tbody></table></div>' +
+        '<form id="form-dk-cb" style="margin-top:12px"><div class="form-row">' +
+        '<div class="field"><label>Domain</label><input type="text" name="domain" placeholder="contoh: situs-judi.example" required></div>' +
+        '</div><button class="btn" type="submit">Tambah ke blokir kustom</button></form>' +
+        '<p class="muted">File: ' + A.esc(cb.file || '—') + '. Subdomain ikut terblokir (suffix match).</p></div>';
+      bindForm('form-dk-wl', function (fd) {
+        A.post('/whitelist', { domain: fd.get('domain'), reason: fd.get('reason') })
+          .then(function () { toast('Domain masuk whitelist.', 'ok'); renderDaftarKustom(); })
+          .catch(function (e) { toast(e.message, 'err'); });
+      });
+      bindForm('form-dk-cb', function (fd) {
+        A.post('/custom-block', { domains: [fd.get('domain')] })
+          .then(function (r) {
+            var o = A.asObject(r);
+            if (o.invalid && o.invalid.length) { toast('Domain tidak valid: ' + o.invalid.join(', '), 'err'); return; }
+            if (o.skipped_duplicate) { toast('Domain sudah ada di blokir kustom.', 'warn'); return; }
+            toast('Domain masuk blokir kustom.', 'ok'); renderDaftarKustom();
+          })
+          .catch(function (e) { toast(e.message, 'err'); });
+      });
+      viewEl.querySelectorAll('button[data-wl-del]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var id = btn.getAttribute('data-wl-del');
+          confirmDlg({ title: 'Hapus dari whitelist', body: 'Domain ini kembali mengikuti daftar blokir seperti biasa.', danger: true, okLabel: 'Ya, hapus' })
+            .then(function (ok) { if (!ok) return; A.del('/whitelist/' + encodeURIComponent(id)).then(function () { toast('Entri whitelist dihapus.', 'ok'); renderDaftarKustom(); }).catch(function (e) { toast(e.message, 'err'); }); });
+        });
+      });
+      viewEl.querySelectorAll('button[data-cb-del]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var dom = btn.getAttribute('data-cb-del');
+          confirmDlg({ title: 'Hapus dari blokir kustom', body: 'Domain ini kembali mengikuti CDB seperti biasa.', detail: 'Domain: ' + dom, danger: true, okLabel: 'Ya, hapus' })
+            .then(function (ok) { if (!ok) return; A.del('/custom-block/' + encodeURIComponent(dom)).then(function () { toast('Domain dihapus dari blokir kustom.', 'ok'); renderDaftarKustom(); }).catch(function (e) { toast(e.message, 'err'); }); });
+        });
+      });
+    }).catch(function (err) { showError(err, viewEl); });
+  }
+
+  /* ---------------- Interface Bot Telegram ---------------- */
+  // Menu Telegram (di tiap mesin): info bot live (getMe), config
+  // alert (token termasking — tidak pernah dikirim utuh ke browser),
+  // state alert + status timer, ubah config dari UI, kirim pesan uji.
+  // Bot Telegram-nya sendiri (daemon telegram-bot.py) merespons
+  // /status /top /clients /sync /qps /alerts hanya untuk chat yang
+  // dikonfigurasi di sini.
+  function renderTelegram() {
+    titleEl.textContent = 'Telegram';
+    viewEl.innerHTML = '<div class="card"><p class="muted">Memuat status Telegram…</p></div>';
+    A.get('/telegram').then(function (d) {
+      if (!stillOn('telegram')) return;
+      var o = A.asObject(d);
+      var bot = A.asObject(o.bot);
+      var cfg = A.asObject(o.config);
+      var st = A.asObject(o.alerts_state);
+      var timer = A.asObject(o.timer);
+      var daemon = A.asObject(o.bot_daemon);
+      var labels = A.asObject(o.alert_labels);
+      var problems = A.asObject(st.problems);
+      var pKeys = Object.keys(problems);
+      var html = '';
+      if (!cfg.readable) {
+        html += '<div class="alert alert-err">File telegram.conf tidak bisa dibaca user dashboard. Perbaiki izin di mesin utama: <span class="mono">chgrp cegatan /etc/cegatan/telegram.conf && chmod 640 /etc/cegatan/telegram.conf</span> lalu muat ulang halaman ini.</div>';
+      }
+      // Kartu 1: bot.
+      var botHtml;
+      if (bot && bot.username) {
+        botHtml = '<dl class="kv"><dt>Bot</dt><dd>@' + A.esc(bot.username) + ' ' + badge('Terhubung', 'ok') + '</dd>' +
+          '<dt>Nama</dt><dd>' + A.esc(bot.first_name || '—') + '</dd>' +
+          '<dt>Bot ID</dt><dd class="mono">' + A.esc(bot.id === undefined || bot.id === null ? '—' : bot.id) + '</dd></dl>';
+      } else {
+        botHtml = '<div class="alert alert-warn">' + A.esc(o.bot_error || 'Bot belum terhubung.') + '</div>';
+      }
+      html += '<div class="card"><h2>Bot Telegram</h2>' + botHtml +
+        '<dl class="kv"><dt>Token</dt><dd>' + (cfg.token_set ? 'Terisi' + (cfg.token_last4 ? ' (…<span class="mono">' + A.esc(cfg.token_last4) + '</span>)' : '') : 'Belum diisi') + '</dd>' +
+        '<dt>Chat ID tujuan</dt><dd class="mono">' + A.esc(cfg.chat_id || '—') + '</dd>' +
+        '<dt>Daemon bot</dt><dd>' + (daemon.active ? badge('Aktif', 'ok') : (daemon.enabled ? badge('Enabled, tidak aktif', 'warn') : badge('Nonaktif', 'grey'))) + '</dd></dl>' +
+        '<p class="muted">Alert dikirim ke chat ini. Bot juga merespons perintah di Telegram (<span class="mono">/status /top /clients /sync /qps /alerts</span>) — hanya chat di atas yang dijawab, chat lain diabaikan. Daemon bot (menu perintah) hanya boleh jalan di SATU mesin per token — di mesin lain biarkan nonaktif, kecuali mesin itu memakai token bot sendiri yang berbeda.</p></div>';
+      // Kartu 2: status alert.
+      var probHtml;
+      if (!pKeys.length) {
+        probHtml = '<p>' + badge('Tidak ada masalah aktif', 'ok') + '</p>';
+      } else {
+        probHtml = '<table class="tbl"><tbody>' + pKeys.map(function (k) {
+          var p = A.asObject(problems[k]);
+          return '<tr><td><strong>' + A.esc(p.title || k) + '</strong><br><span class="muted">' + A.esc(p.detail || '') + '</span></td><td>' + A.esc(A.fmtAgo(p.since)) + '</td></tr>';
+        }).join('') + '</tbody></table>';
+      }
+      html += '<div class="card"><h2>Status Alert</h2>' + probHtml +
+        '<dl class="kv"><dt>Timer alert-check</dt><dd>' + (timer.active ? badge('Aktif', 'ok') : badge('Tidak aktif', 'danger')) + '</dd>' +
+        '<dt>Jalan berikut</dt><dd>' + A.esc(A.fmtWIB(timer.next_run)) + '</dd>' +
+        '<dt>Jalan terakhir</dt><dd>' + A.esc(A.fmtWIB(timer.last_run)) + '</dd>' +
+        '<dt>Serial Kominfo</dt><dd class="mono">' + A.esc(st.serial === undefined || st.serial === null ? '—' : st.serial) + ' (tidak berubah sejak ' + A.esc(A.fmtWIB(st.serial_since)) + ')</dd></dl>' +
+        '<p class="muted">Alert hanya dikirim saat transisi (masalah muncul / pulih), bukan tiap 5 menit.</p></div>';
+      // Kartu 3: pengaturan + pesan uji.
+      var cats = ['sync', 'serial', 'dnstap', 'services', 'peers'];
+      var alerts = A.asObject(cfg.alerts);
+      var checkHtml = cats.map(function (c) {
+        var label = labels[c] || c;
+        var on = alerts[c] !== false;
+        return '<label style="display:block;font-weight:normal"><input type="checkbox" name="alert_' + c + '"' + (on ? ' checked' : '') + '> ' + A.esc(label) + '</label>';
+      }).join('');
+      html += '<div class="card"><h2>Pengaturan Alert</h2>' +
+        '<form id="form-telegram">' +
+        '<div class="form-row"><div class="field"><label>Bot token (kosongkan bila tidak diubah)</label><input type="password" name="bot_token" placeholder="123456789:AAE…" autocomplete="off"></div>' +
+        '<div class="field"><label>Chat ID tujuan</label><input type="text" name="chat_id" value="' + A.esc(cfg.chat_id || '') + '" placeholder="contoh: 123456789"></div>' +
+        '<div class="field"><label>Serial basi (jam)</label><input type="number" name="serial_stale_hours" min="1" max="168" value="' + A.esc(cfg.serial_stale_hours || 2) + '"></div></div>' +
+        '<div class="field"><label>Jenis alert yang aktif</label>' + checkHtml + '</div>' +
+        '<p class="muted">Token tidak pernah ditampilkan di sini — yang tersimpan hanya status "terisi". Perubahan langsung berlaku di run timer berikutnya (config dibaca ulang tiap run, tanpa restart).</p>' +
+        '<button class="btn" type="submit">Simpan pengaturan</button> ' +
+        '<button class="btn btn-secondary" type="button" id="btn-tele-test">Kirim Pesan Uji</button>' +
+        '</form><div id="tele-test-result" style="margin-top:14px"></div></div>';
+      viewEl.innerHTML = html;
+      bindForm('form-telegram', function (fd) {
+        var payload = {};
+        var tok = String(fd.get('bot_token') || '').trim();
+        if (tok) payload.bot_token = tok;
+        payload.chat_id = String(fd.get('chat_id') || '').trim();
+        var stale = parseInt(String(fd.get('serial_stale_hours') || '2'), 10);
+        if (!isNaN(stale)) payload.serial_stale_hours = stale;
+        var al = {};
+        cats.forEach(function (c) { al[c] = fd.get('alert_' + c) === 'on'; });
+        payload.alerts = al;
+        A.put('/telegram/config', payload).then(function () {
+          toast('Pengaturan Telegram disimpan.', 'ok'); renderTelegram();
+        }).catch(function (e) { toast(e.message, 'err'); });
+      });
+      var testBtn = document.getElementById('btn-tele-test');
+      if (testBtn) testBtn.addEventListener('click', function () {
+        var resEl = document.getElementById('tele-test-result');
+        if (resEl) resEl.innerHTML = '<p class="muted">Mengirim pesan uji…</p>';
+        A.post('/telegram/test', {}).then(function (r) {
+          if (!stillOn('telegram')) return;
+          var ok = r && r.sent === true;
+          if (resEl) resEl.innerHTML = '<div class="alert ' + (ok ? 'alert-ok' : 'alert-err') + '">' + A.esc(ok ? 'Pesan uji terkirim ke Telegram.' : ('Gagal kirim: ' + (r.error || r.output || 'tidak diketahui'))) + '</div>';
+          if (ok) toast('Pesan uji terkirim.', 'ok');
+        }).catch(function (e) {
+          if (resEl) resEl.innerHTML = '<div class="alert alert-err">' + A.esc(e.message) + '</div>';
+        });
+      });
+    }).catch(function (err) { showError(err, viewEl); });
+  }
+
   /* ---------------- Router ---------------- */
   var RENDERERS = {
-    'ringkasan': renderRingkasan, 'live': renderLive, 'stats': renderStats,
+    'ringkasan': renderRingkasan, 'semua-mesin': renderSemuaMesin, 'live': renderLive, 'stats': renderStats,
+    'query-log': renderQueryLog,
     'acl': renderAcl, 'blacklist': renderBlacklist, 'blacklist-custom': renderBlacklistCustom,
-    'whitelist': renderWhitelist, 'rtbh': renderRtbh, 'metrics': renderMetrics,
+    'whitelist': renderWhitelist, 'daftar-kustom': renderDaftarKustom, 'rtbh': renderRtbh, 'metrics': renderMetrics,
     'dnstest': renderDnsTest, 'logs': renderLogs, 'system': renderSystem,
-    'settings': renderSettings
+    'settings': renderSettings, 'telegram': renderTelegram
   };
 
   function navigate(menuId) {

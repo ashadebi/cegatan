@@ -1,0 +1,21 @@
+# cegatan-telegram-bot.service -- bot Telegram Cegatan (menu interaktif)
+# Daemon long-polling getUpdates di mesin UTAMA. Menjawab perintah dari
+# chat yang dikonfigurasi di /etc/cegatan/telegram.conf (hanya chat itu).
+# Jalan sebagai root (baca telegram.conf mode 600 + peers.conf mode 640).
+# TIDAK BENTROK dengan alert-check.py: alert-check hanya memanggil
+# sendMessage, TIDAK PERNAH memanggil getUpdates; offset getUpdates
+# dikelola bot ini sendiri (/var/lib/cegatan/telegram-bot-offset.json).
+[Unit]
+Description=Bot Telegram Cegatan (menu interaktif)
+After=network-online.target cegatan-dashboard.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/python3 /opt/cegatan/scripts/telegram-bot.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

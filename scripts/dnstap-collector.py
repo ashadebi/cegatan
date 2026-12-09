@@ -35,6 +35,14 @@ Agregasi:
     terakhir — untuk endpoint dashboard /api/v1/top-blocked. File
     ditulis tiap kali snapshot ditulis; hitungan bertahan walau
     collector di-restart (file dimuat ulang saat start).
+  * Hitungan kumulatif per klien per hari (WIB) disimpan
+    DailyClientsCounter ke clients-daily.json + arsip
+    clients-YYYY-MM-DD.json 7 hari terakhir — untuk endpoint dashboard
+    /api/v1/top-clients. Pola sama seperti hitungan domain terblokir.
+  * Ring buffer query terakhir disimpan QueryLog ke query-log.jsonl
+    (satu baris JSON per query: ts, client, domain, qtype, blocked;
+    maks 50000 baris, baris terlama dibuang) — untuk endpoint dashboard
+    /api/v1/query-log.
   * Output JSON ditulis atomik (file .tmp + os.replace) tiap --interval detik
     dan saat SIGTERM/SIGINT.
 
@@ -497,11 +505,14 @@ class Aggregator:
     entri baru di bucket itu diabaikan (bukan crash).
     """
 
-    def __init__(self, window_minutes, max_recent, blocklist, daily=None):
+    def __init__(self, window_minutes, max_recent, blocklist, daily=None,
+                 clients=None, query_log=None):
         self.window_minutes = window_minutes
         self.max_recent = max_recent
         self.blocklist = blocklist
         self.daily = daily  # DailyBlockedCounter (None = hitungan harian mati)
+        self.clients = clients  # DailyClientsCounter (None = mati)
+        self.query_log = query_log  # QueryLog (None = mati)
         self.buckets = {}
         self.last_blocked = deque(maxlen=max_recent)
         # Bucket per detik untuk QPS real-time (jendela 60 detik).
@@ -555,7 +566,9 @@ class Aggregator:
         second = int(time.time())
         qb = self._qps_bucket(second)
         qb[0] += 1
+        blocked = False
         if self.blocklist is not None and self.blocklist.is_blocked(qname):
+            blocked = True
             self._count(bucket["blocked"], qname)
             qb[1] += 1
             if self.daily is not None:
@@ -565,8 +578,15 @@ class Aggregator:
                 "client": client,
                 "time": now_iso(),
             })
-            return True
-        return False
+        # Hitungan per-klien harian (SEMUA query) + log query (SEMUA
+        # query) — dicatat di sini, bukan hanya untuk yang terblokir.
+        if self.clients is not None:
+            self.clients.add(client, blocked)
+        if self.query_log is not None:
+            self.query_log.add(now_iso(), client, qname,
+                               qtype_name(qtype) if qtype else "other",
+                               blocked)
+        return blocked
 
     def prune(self):
         """Buang bucket lebih tua dari window+5 menit."""
@@ -771,6 +791,272 @@ class DailyBlockedCounter:
         return data
 
 
+# ---------------------------------------------------------------- klien harian
+CLIENTS_DAILY_FILE = "clients-daily.json"
+CLIENTS_ARCHIVE_PREFIX = "clients-"
+CLIENTS_RETAIN_DAYS = 7
+CLIENTS_MAX_IPS = 20000
+
+
+class DailyClientsCounter:
+    """Penghitung kumulatif query per KLIEN per hari (WIB).
+
+    Untuk statistik "Klien Teratas" di dashboard — menjawab "IP mana yang
+    query paling banyak / paling sering kena blokir" — yang tidak bisa
+    dijawab agregat 60 menit (hilang tiap restart collector).
+
+    File clients-daily.json di direktori yang sama dengan aggregates.json:
+      {"date": "YYYY-MM-DD",
+       "clients": {ip: {"total": N, "blocked": M}},
+       "total": N, "blocked": M}
+    Ditulis tiap kali snapshot ditulis (tiap --interval detik). Saat
+    start, file hari ini dimuat ulang agar hitungan bertahan walau
+    collector di-restart. Bila tanggal berganti (tengah malam WIB),
+    hari kemarin diarsipkan ke clients-YYYY-MM-DD.json (disimpan 7 hari
+    terakhir, yang lebih lama dihapus) lalu hitungan hari ini direset.
+    """
+
+    def __init__(self, out_dir, retain_days=CLIENTS_RETAIN_DAYS,
+                 now_fn=None):
+        self.out_dir = out_dir
+        self.retain_days = retain_days
+        self._now = now_fn or (lambda: datetime.now(WIB))
+        self.date = self._today()
+        self.clients = {}
+        self.total = 0
+        self.blocked = 0
+        self._load()
+
+    def _today(self):
+        return self._now().strftime("%Y-%m-%d")
+
+    @property
+    def daily_path(self):
+        return os.path.join(self.out_dir, CLIENTS_DAILY_FILE)
+
+    def _archive_path(self, date_str):
+        return os.path.join(self.out_dir,
+                            "%s%s.json" % (CLIENTS_ARCHIVE_PREFIX, date_str))
+
+    def _load(self):
+        """Muat file hari ini (bila ada + tanggalnya cocok).
+
+        Bila file berisi tanggal kemarin (collector mati semalam),
+        arsipkan dulu lalu reset — jangan campur hitungan dua hari."""
+        try:
+            with open(self.daily_path, encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, dict):
+            return
+        saved_date = raw.get("date")
+        clients = raw.get("clients")
+        if not isinstance(clients, dict):
+            return
+        if saved_date == self.date:
+            for ip, counts in clients.items():
+                if not isinstance(counts, dict):
+                    continue
+                try:
+                    total = int(counts.get("total", 0))
+                    blocked = int(counts.get("blocked", 0))
+                except (TypeError, ValueError):
+                    continue
+                self.clients[str(ip)] = {"total": total, "blocked": blocked}
+            self.total = sum(c["total"] for c in self.clients.values())
+            self.blocked = sum(c["blocked"] for c in self.clients.values())
+        elif isinstance(saved_date, str) and saved_date < self.date:
+            self._archive(saved_date, clients)
+            self._prune()
+        # saved_date di masa depan (jam mundur): abaikan isinya.
+
+    def _archive(self, date_str, clients):
+        """Simpan hitungan satu hari ke file arsip (bila ada isinya)."""
+        if not clients:
+            return
+        clean = {}
+        for ip, counts in clients.items():
+            if not isinstance(counts, dict):
+                continue
+            try:
+                clean[str(ip)] = {
+                    "total": int(counts.get("total", 0)),
+                    "blocked": int(counts.get("blocked", 0))}
+            except (TypeError, ValueError):
+                continue
+        if not clean:
+            return
+        data = {"date": date_str, "clients": clean,
+                "total": sum(c["total"] for c in clean.values()),
+                "blocked": sum(c["blocked"] for c in clean.values())}
+        try:
+            os.makedirs(self.out_dir, exist_ok=True)
+            tmp = self._archive_path(date_str) + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False)
+                fh.write("\n")
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, self._archive_path(date_str))
+        except OSError as exc:
+            log("peringatan: arsip klien harian %s gagal ditulis: %s"
+                % (date_str, exc))
+
+    def _prune(self):
+        """Hapus arsip klien harian lebih tua dari retain_days."""
+        cutoff = (self._now().date()
+                  - timedelta(days=self.retain_days)).strftime("%Y-%m-%d")
+        try:
+            names = os.listdir(self.out_dir)
+        except OSError:
+            return
+        for name in names:
+            if not (name.startswith(CLIENTS_ARCHIVE_PREFIX)
+                    and name.endswith(".json")):
+                continue
+            date_part = name[len(CLIENTS_ARCHIVE_PREFIX):-len(".json")]
+            if date_part < cutoff:
+                try:
+                    os.unlink(os.path.join(self.out_dir, name))
+                except OSError:
+                    pass
+
+    def _rollover_if_needed(self):
+        today = self._today()
+        if today != self.date:
+            self._archive(self.date, dict(self.clients))
+            self._prune()
+            self.date = today
+            self.clients = {}
+            self.total = 0
+            self.blocked = 0
+
+    def add(self, client, blocked):
+        """Catat satu query dari klien ini (hari WIB ini)."""
+        if not client:
+            return
+        self._rollover_if_needed()
+        entry = self.clients.get(client)
+        if entry is None:
+            if len(self.clients) >= CLIENTS_MAX_IPS:
+                # Bila sudah 20000 IP unik: tetap hitung total global,
+                # tapi jangan tambah IP baru (bukan crash).
+                self.total += 1
+                if blocked:
+                    self.blocked += 1
+                return
+            entry = {"total": 0, "blocked": 0}
+            self.clients[client] = entry
+        entry["total"] += 1
+        self.total += 1
+        if blocked:
+            entry["blocked"] += 1
+            self.blocked += 1
+
+    def write(self):
+        """Tulis clients-daily.json secara atomik (mode 0644)."""
+        self._rollover_if_needed()
+        data = {"date": self.date,
+                "clients": dict(self.clients),
+                "total": self.total,
+                "blocked": self.blocked}
+        try:
+            os.makedirs(self.out_dir, exist_ok=True)
+            tmp = self.daily_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False)
+                fh.write("\n")
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, self.daily_path)
+        except OSError as exc:
+            log("peringatan: hitungan klien harian gagal ditulis: %s" % exc)
+        return data
+
+
+# ---------------------------------------------------------------- log query
+QUERY_LOG_FILE = "query-log.jsonl"
+QUERY_LOG_MAX_LINES = 50000
+QUERY_LOG_TRIM_MARGIN = 5000
+
+
+class QueryLog:
+    """Ring buffer query terakhir di file JSONL (untuk menu Log Query).
+
+    Satu baris per query:
+      {"ts": "<ISO WIB>", "client": "<ip>", "domain": "...",
+       "qtype": "A", "blocked": true/false}
+    Ditulis append tiap snapshot (bukan per query) agar tidak membebani
+    disk. Dibatasi QUERY_LOG_MAX_LINES baris: bila melewati batas +
+    margin, file ditulis ulang hanya dengan 50000 baris terakhir.
+    Jumlah baris dihitung ulang saat start agar batas tetap berlaku
+    melewati restart collector.
+    """
+
+    def __init__(self, path, max_lines=QUERY_LOG_MAX_LINES,
+                 trim_margin=QUERY_LOG_TRIM_MARGIN):
+        self.path = path
+        self.max_lines = max_lines
+        # Margin di atas batas sebelum trim jalan (hindari tulis ulang
+        # tiap flush di produksi); 0 = trim tepat saat melewati batas.
+        self.trim_margin = trim_margin
+        self.pending = []
+        self.count = 0
+        self._count_existing()
+
+    def _count_existing(self):
+        try:
+            with open(self.path, "r", encoding="utf-8") as fh:
+                self.count = sum(1 for _ in fh)
+        except OSError:
+            self.count = 0
+        if self.count > self.max_lines + self.trim_margin:
+            self._trim()
+
+    def add(self, ts, client, domain, qtype, blocked):
+        self.pending.append({"ts": ts, "client": client, "domain": domain,
+                             "qtype": qtype, "blocked": bool(blocked)})
+
+    def flush(self):
+        """Append entri tertunda ke file; kembalikan jumlah baris ditulis."""
+        if not self.pending:
+            return 0
+        try:
+            parent = os.path.dirname(self.path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(self.path, "a", encoding="utf-8") as fh:
+                for entry in self.pending:
+                    fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            n = len(self.pending)
+            self.pending = []
+            self.count += n
+        except OSError as exc:
+            log("peringatan: log query gagal ditulis: %s" % exc)
+            self.pending = []
+            return 0
+        if self.count > self.max_lines + self.trim_margin:
+            self._trim()
+        return n
+
+    def _trim(self):
+        """Tulis ulang file hanya dengan max_lines baris terakhir."""
+        try:
+            with open(self.path, "r", encoding="utf-8") as fh:
+                lines = fh.readlines()
+        except OSError:
+            return
+        keep = lines[-self.max_lines:]
+        try:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.writelines(keep)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, self.path)
+            self.count = len(keep)
+        except OSError as exc:
+            log("peringatan: trim log query gagal: %s" % exc)
+
+
 # ---------------------------------------------------------------- FrameStream
 class FrameBuffer:
     """Akumulasi byte dari recv dan keluarkan frame lengkap.
@@ -950,6 +1236,10 @@ def write_snapshot(agg, out_path):
     # walau trafik sepi.
     if agg.daily is not None:
         agg.daily.write()
+    if agg.clients is not None:
+        agg.clients.write()
+    if agg.query_log is not None:
+        agg.query_log.flush()
     return data
 
 
@@ -1030,8 +1320,14 @@ def main(argv=None):
     # endpoint dashboard /api/v1/top-blocked: file blocked-daily.json di
     # direktori yang sama dengan aggregates.json.
     daily = DailyBlockedCounter(os.path.dirname(args.out) or ".")
+    # Hitungan harian per klien (untuk /api/v1/top-clients) + ring buffer
+    # log query (untuk /api/v1/query-log): file clients-daily.json +
+    # query-log.jsonl di direktori yang sama.
+    clients = DailyClientsCounter(os.path.dirname(args.out) or ".")
+    query_log = QueryLog(os.path.join(os.path.dirname(args.out) or ".",
+                                      QUERY_LOG_FILE))
     agg = Aggregator(args.window_minutes, args.max_recent, blocklist,
-                     daily=daily)
+                     daily=daily, clients=clients, query_log=query_log)
 
     shutdown = {"flag": False}
 
@@ -1291,7 +1587,10 @@ def run_self_test():
     tmpdir = tempfile.mkdtemp(prefix="dnstap-test-")
     blocklist = _FakeBlocklist({"pornhub.com"})
     daily = DailyBlockedCounter(tmpdir)
-    agg = Aggregator(60, 50, blocklist, daily=daily)
+    clients = DailyClientsCounter(tmpdir)
+    qlog = QueryLog(os.path.join(tmpdir, QUERY_LOG_FILE))
+    agg = Aggregator(60, 50, blocklist, daily=daily, clients=clients,
+                     query_log=qlog)
 
     # Bangun stream: READY, START, QUERY pornhub (terblokir), QUERY
     # google (lolos), RESPONSE example (type 6, harus DIABAIKAN).
@@ -1456,6 +1755,68 @@ def run_self_test():
               daily_reload.domains.get("pornhub.com") == 2
               and daily_reload.total == 2)
 
+    # Hitungan per klien harian (agg): 192.168.1.10 total 2 blokir 1,
+    # 127.0.0.1 total 1 blokir 1 (3 query: pornhub blokir, google lolos,
+    # pornhub blokir).
+    check("klien harian (agg): 192.168.1.10 total 2 blokir 1",
+          agg.clients is not None
+          and agg.clients.clients.get("192.168.1.10") == {"total": 2, "blocked": 1})
+    check("klien harian (agg): 127.0.0.1 total 1 blokir 1",
+          agg.clients is not None
+          and agg.clients.clients.get("127.0.0.1") == {"total": 1, "blocked": 1})
+    check("klien harian (agg): total 3 blokir 2",
+          agg.clients is not None
+          and agg.clients.total == 3 and agg.clients.blocked == 2)
+    clients_path = os.path.join(tmpdir, CLIENTS_DAILY_FILE)
+    check("klien harian (agg): clients-daily.json ditulis",
+          os.path.isfile(clients_path))
+    if os.path.isfile(clients_path):
+        with open(clients_path, "r", encoding="utf-8") as fh:
+            back_clients = json.load(fh)
+        check("klien harian (agg): file berisi 192.168.1.10 total 2",
+              back_clients.get("clients", {}).get("192.168.1.10", {}).get("total") == 2
+              and back_clients.get("total") == 3)
+        clients_reload = DailyClientsCounter(tmpdir)
+        check("klien harian (agg): reload memuat 192.168.1.10 total 2",
+              clients_reload.clients.get("192.168.1.10", {}).get("total") == 2
+              and clients_reload.total == 3)
+
+    # Log query (agg): 3 baris (pornhub blokir, google lolos, pornhub blokir).
+    qlog_path = os.path.join(tmpdir, QUERY_LOG_FILE)
+    check("log query (agg): query-log.jsonl ditulis",
+          os.path.isfile(qlog_path))
+    if os.path.isfile(qlog_path):
+        with open(qlog_path, "r", encoding="utf-8") as fh:
+            qlines = [json.loads(line) for line in fh if line.strip()]
+        check("log query (agg): 3 baris",
+              len(qlines) == 3)
+        check("log query (agg): baris 1 pornhub blokir dari 192.168.1.10",
+              len(qlines) >= 1 and qlines[0].get("domain") == "pornhub.com"
+              and qlines[0].get("blocked") is True
+              and qlines[0].get("client") == "192.168.1.10"
+              and qlines[0].get("qtype") == "A")
+        check("log query (agg): baris 2 google lolos",
+              len(qlines) >= 2 and qlines[1].get("domain") == "google.com"
+              and qlines[1].get("blocked") is False)
+        check("log query (agg): baris 3 pornhub blokir dari 127.0.0.1",
+              len(qlines) >= 3 and qlines[2].get("domain") == "pornhub.com"
+              and qlines[2].get("client") == "127.0.0.1")
+
+    # Trim log query: batas kecil (5 baris, margin 0) + 8 entri ->
+    # tersisa 5 terakhir.
+    trim_path = os.path.join(tmpdir, "query-log-trim.jsonl")
+    qlog_trim = QueryLog(trim_path, max_lines=5, trim_margin=0)
+    for i in range(8):
+        qlog_trim.add(now_iso(), "10.0.0.%d" % i, "d%d.example" % i,
+                      "A", False)
+    qlog_trim.flush()
+    with open(trim_path, "r", encoding="utf-8") as fh:
+        trim_lines = [json.loads(line) for line in fh if line.strip()]
+    check("log query trim: 8 entri -> tersisa 5 baris terakhir",
+          len(trim_lines) == 5
+          and trim_lines[0].get("domain") == "d3.example"
+          and trim_lines[-1].get("domain") == "d7.example")
+
     # Rollover + arsip + prune + reset, dengan jam yang dikendalikan:
     # hari 1 (7 Des 23:59) -> hari 2 (8 Des 00:01).
     ddir = os.path.join(tmpdir, "daily")
@@ -1511,6 +1872,34 @@ def run_self_test():
     dc3 = DailyBlockedCounter(ddir, now_fn=lambda: day2)
     check("harian rollover: reload hari 2 memuat sbobet 1 (setelah write)",
           dc3.domains.get("sbobet.com") == 1 and dc3.total == 1)
+
+    # Rollover klien harian (jam dikendalikan): hari 1 -> hari 2.
+    cdir = os.path.join(tmpdir, "clients")
+    os.makedirs(cdir, exist_ok=True)
+    now_holder2 = {"now": day1}
+    cc = DailyClientsCounter(cdir, now_fn=lambda: now_holder2["now"])
+    cc.add("192.168.1.10", True)
+    cc.add("192.168.1.10", False)
+    cc.add("192.168.1.11", False)
+    check("klien rollover: hari 1 total 3 blokir 1",
+          cc.total == 3 and cc.blocked == 1
+          and cc.clients.get("192.168.1.10") == {"total": 2, "blocked": 1})
+    cc.write()
+    now_holder2["now"] = day2
+    cc.add("192.168.1.12", True)
+    check("klien rollover: arsip 2026-12-07 dibuat saat ganti hari",
+          os.path.isfile(os.path.join(cdir, "clients-2026-12-07.json")))
+    arch_cpath = os.path.join(cdir, "clients-2026-12-07.json")
+    if os.path.isfile(arch_cpath):
+        with open(arch_cpath, "r", encoding="utf-8") as fh:
+            back_carch = json.load(fh)
+        check("klien rollover: arsip berisi 192.168.1.10 total 2 blokir 1",
+              back_carch.get("clients", {}).get("192.168.1.10") == {"total": 2, "blocked": 1}
+              and back_carch.get("total") == 3)
+    check("klien rollover: hari baru reset (total 1 blokir 1)",
+          cc.total == 1 and cc.blocked == 1
+          and cc.clients.get("192.168.1.12") == {"total": 1, "blocked": 1}
+          and cc.clients.get("192.168.1.10") is None)
 
     # QPS real-time: 3 query dalam 60 detik terakhir -> qps = 3/60 = 0.05,
     # blocked 2/60 = 0.03. (Ketiga query di atas masuk dalam 60 detik

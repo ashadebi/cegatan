@@ -1,13 +1,16 @@
-# cegatan-sync-kominfo.timer -- tiap 6 jam
+# cegatan-sync-kominfo.timer -- tiap 1 jam (IXFR)
 # Lihat cegatan-sync-kominfo.service: timer ini HANYA diaktifkan bila
 # appliance sync langsung ke slave. Bila memakai relay host, timer ini
 # tetap terpasang tapi NONAKTIF (install.sh menanyakannya).
+# 1 jam (bukan 6 jam) sejak IXFR: jendela journal slave hanya 1 perubahan
+# serial, jadi cek tiap jam menaikkan hit rate IXFR. Run yang serialnya
+# sama hanya cek serial (ringan) dan berhenti sebagai "unchanged".
 
 [Unit]
-Description=Cegatan sync blacklist slave Kominfo (tiap 6 jam)
+Description=Cegatan sync blacklist slave Kominfo (tiap 1 jam, IXFR)
 
 [Timer]
-OnCalendar=*-*-* 00,06,12,18:00:00
+OnCalendar=hourly
 RandomizedDelaySec=300
 Persistent=true
 Unit=cegatan-sync-kominfo.service

@@ -1,0 +1,14 @@
+# cegatan-alert-check.timer -- cek alert Telegram tiap 5 menit
+# Alert hanya dikirim saat transisi (masalah muncul / pulih), jadi
+# timer yang sering tidak menyebabkan spam.
+[Unit]
+Description=Cegatan alert Telegram tiap 5 menit
+
+[Timer]
+OnCalendar=*:0/5
+RandomizedDelaySec=30
+Persistent=true
+Unit=cegatan-alert-check.service
+
+[Install]
+WantedBy=timers.target

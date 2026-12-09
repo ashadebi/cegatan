@@ -29,6 +29,25 @@ DEFAULTS = {
         "custom_sources": "/etc/cegatan/custom-sources.json",
         "cdb_main": "/var/lib/dnsdist/trustpositif.cdb",
         "custom_domains": "/var/lib/cegatan/lists/custom-domains.txt",
+        # Blokir kustom cepat (Fitur 5): 1 domain/baris, dibaca dnsdist
+        # sebagai SuffixMatchNode SETELAH whitelist dan SEBELUM CDB.
+        "custom_block": "/var/lib/dnsdist/custom-block.txt",
+        # Token peer (Fitur 1): /etc/cegatan/peer-token (mode 640
+        # root:cegatan — HARUS bisa dibaca user cegatan).
+        "peer_token": "/etc/cegatan/peer-token",
+        # Daftar peer (Fitur 1, hanya mesin utama): /etc/cegatan/peers.conf.
+        "peers_conf": "/etc/cegatan/peers.conf",
+        # Interface bot Telegram (dashboard): telegram.conf berisi
+        # bot_token + chat_id + serial_stale_hours + on/off per jenis
+        # alert. HARUS mode 640 root:cegatan supaya dashboard (user
+        # cegatan) bisa membaca/menulisnya; 600 root-only membuat menu
+        # Telegram tidak bisa menampilkan config.
+        "telegram_conf": "/etc/cegatan/telegram.conf",
+        # State alert (ditulis alert-check.py tiap run, dibaca menu
+        # Telegram + bot): masalah aktif + pelacakan serial.
+        "alerts_state": "/var/lib/cegatan/alerts-state.json",
+        # Script pemeriksa + pengirim alert (dipanggil tombol Pesan Uji).
+        "alert_check_script": "/opt/cegatan/scripts/alert-check.py",
         "sync_runs_dir": "/var/lib/cegatan/sync-runs",
         "backup_dir": "/var/lib/cegatan/backups",
         "scripts_dir": "/opt/cegatan/scripts",

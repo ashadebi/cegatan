@@ -314,6 +314,31 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_text(404, "tidak ditemukan")
             return
 
+        if path == "/api/v1/peer-status" and method == "GET":
+            # Fitur 1 (dashboard gabungan): ringkasan mesin ini untuk
+            # di-poll dashboard utama. Dijaga TOKEN PEER (bukan login
+            # admin): header X-Peer-Token vs /etc/cegatan/peer-token.
+            # Tanpa token yang cocok -> 403; token belum dikonfigurasi
+            # -> 503 (bukan 404, supaya operator tahu penyebabnya).
+            ok, why = api_mod.check_peer_token(
+                config, self.headers.get("X-Peer-Token") or "")
+            if not ok:
+                status = 503 if "belum dikonfigurasi" in why else 403
+                self._send_json(status, {"ok": False, "error": why})
+                return
+            try:
+                data = api_mod.peer_status_data(config)
+            except Exception:  # noqa: BLE001
+                ref = secrets.token_hex(4)
+                sys.stderr.write("ERROR ref=%s\n%s"
+                                 % (ref, traceback.format_exc()))
+                self._send_json(500, {"ok": False,
+                                      "error": "kesalahan internal, periksa "
+                                               "log server (ref: %s)" % ref})
+                return
+            self._send_json(200, {"ok": True, "data": data})
+            return
+
         if path.startswith("/api/v1/"):
             segments = [s for s in path[len("/api/v1/"):].split("/") if s]
             # M1: cek Origin untuk semua aksi tulis API.

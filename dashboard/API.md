@@ -150,6 +150,7 @@ server.
 |---|---|---|
 | GET | `/health` | `{"ok": true}` — liveness |
 | GET | `/metrics` | Prometheus (BUKAN /api/v1; dibatasi allowlist `[metrics]`, di luar allowlist → 403) |
+| GET | `/api/v1/peer-status` | Ringkasan mesin ini untuk dashboard gabungan (Fitur 1) — dijaga TOKEN PEER via header `X-Peer-Token` (bukan login admin). Token belum dikonfigurasi → 503; token salah → 403. Jawab `{"ok":true,"data":{name, serial, records, last_sync_status, last_sync_at, qps, blocked_today, services, top_blocked_today}}`. Token di `/etc/cegatan/peer-token` (mode 640 root:cegatan) |
 | POST | `/api/v1/auth/login` | Body `{"username","password"}` → set cookie sesi + `{"user","expires_at"}` |
 
 ### Auth (login)
@@ -166,11 +167,14 @@ server.
 | GET | `/api/v1/summary` | login | Status layanan (+`since`), QPS, rasio blokir (fraksi), `total_queries`, `blocked`, sync terakhir, sesi BGP (`bird.rtbh_routes`); sekaligus menyimpan agregat menit ini |
 | GET | `/api/v1/live` | login | QPS (angka `qps` + `blocked_qps`), blocked/allowed, `blocked_ratio` (fraksi 0-1), cache hit ratio (fraksi), `latency_avg_us` (mikrodetik; p95/p99 tidak tersedia), riwayat 60 menit, services, bird, last_sync. `top_blocked_domains`/`top_clients`/`top_domains`/`recent_blocked` dari agregat dnstap (jendela 60 menit); bila log per query belum aktif, list kosong + penjelasan di `top_domains_note` |
 | GET | `/api/v1/top-blocked?range=today\|7d` | login | Domain terblokir terbanyak DENGAN JUMLAH per domain (`domains`: `[{domain, count, pct}]` top 20 terurut desc + `total` + `date` + `range`). `today` = hitungan hari ini (WIB) dari `blocked-daily.json`; `7d` = jumlah 7 hari terakhir (hari ini + 6 arsip `blocked-YYYY-MM-DD.json`). Bila file harian belum ada, list kosong + `note`. Dipakai kartu "Domain Terblokir Terbanyak" di Statistik DNS (tabel + tombol Hari ini / 7 hari) dan top 5 di Ringkasan |
+| GET | `/api/v1/top-clients?range=today\|7d` | login | (Fitur 3) Klien teratas: `by_total` + `by_blocked` (masing-masing top 20 `[{client, total, blocked, pct, blocked_pct}]`) + `total` + `blocked` + `date` + `range`. Sumber: `clients-daily.json` (+ arsip `clients-YYYY-MM-DD.json`) yang ditulis collector, pola sama seperti top-blocked. Dipakai kartu "Klien Teratas" di Statistik DNS (tabel + tombol Hari ini / 7 hari) dan top 5 di Ringkasan |
+| GET | `/api/v1/query-log?domain=&client=&blocked=&limit=100` | login | (Fitur 4) Cari query terakhir di `query-log.jsonl` (terbaru dulu). `domain` = substring case-insensitive; `client` = IP persis; `blocked` = `true` (hanya terblokir) / `false` (hanya lolos) / kosong (semua); `limit` 1–500 (default 100). Dibaca dari akhir file, berhenti setelah `limit` cocok — pencarian query terbaru tetap cepat walau file 50.000 baris. Jawab `{"items":[{ts,client,domain,qtype,blocked}],"scanned","matched","file_lines","file_size","note"}`. Bila collector belum menulis file, `items` kosong + `note` |
+| GET | `/api/v1/peers` | login | (Fitur 1) Semua mesin: entri lokal + peer dari `/etc/cegatan/peers.conf`, di-poll server-side via `/api/v1/peer-status` (timeout 5 detik, cache 60 detik). Peer tak terjangkau → `online: false` + `error` (bukan gagal total). Bila `peers.conf` tidak ada, hanya entri lokal. Dipakai halaman "Semua Mesin" (hanya bermakna di mesin utama) |
 | GET | `/api/v1/stats/dns?minutes=60` | login | Lalu lintas (`total`,`qps`,`udp`=total-tcp-tls-doh,`tcp`,`tls`,`dot`=tls,`doh`; per tipe query tidak tersedia — lihat `traffic.note`), penegakan (`blocked`,`allowed`,`acl_refused`), rekursi (`recursive`/`recursed`,`cache_hits`,`cache_hit_ratio` fraksi,`avg_time_ms`,`expired`), hasil (`rcodes`={SERVFAIL,NXDOMAIN}), kinerja (`avg_latency_ms`,`queue`=requestlist.avg,`load`,`memory_bytes`,`cache_size`; p95/`unbound_connections` tidak tersedia) + riwayat agregat |
 | GET | `/api/v1/blacklist?q=<domain>` | login | Status SATU file efektif `trustpositif.cdb` (merge Kominfo + custom) + daftar custom (`lists/custom-domains.txt`): ada/tidak, ukuran, mtime, jumlah record; bila `q` diisi: lookup suffix-aware `cdb -q` + cek daftar custom + status whitelist + asal domain (`sources`); plus riwayat sync + field `sync_status` (status sync slave Kominfo dari `sync-status.json`, lihat "Blacklist — status sync slave Kominfo" di bawah) + field `merge` (manifest merge) + field `sources_info` (info file per sumber) |
 | GET | `/api/v1/metrics-status` | login | Status exporter (`exporters`: dnsdist/unbound/bird/dashboard, masing-masing `name`/`url`/`status` "up"/"down") + status komponen + contoh scrape config Prometheus |
 | POST | `/api/v1/metrics-status` | login | Body `{"action":"test","exporter":"dnsdist\|unbound\|bird\|dashboard"}` → uji exporter dari sisi server, jawab `{"ok","exporter","detail"}` |
-| GET/POST | `/api/v1/dns-test` | login | Body/query `{"domain","type":"A"}` → `dig @127.0.0.1 <domain> <type>` (timeout 5 dtk) + cek `cdb -q` + deteksi jawaban sinkhole `lamanlabuh.aduankonten.id` → `{"blocked","answer","answers","rcode","latency_ms","source","blocked_main","blocked_custom","sinkhole_answer","dig_rc","dig_error"}` |
+| GET/POST | `/api/v1/dns-test` | login | Body/query `{"domain","type":"A"}` → `dig @127.0.0.1 <domain> <type>` (timeout 5 dtk) + cek `cdb -q` + deteksi jawaban sinkhole `lamanlabuh.aduankonten.id` → `{"blocked","answer","answers","rcode","latency_ms","source","reason","whitelisted","blocked_custom_fast","blocked_main","blocked_custom","sinkhole_answer","dig_rc","dig_error"}`. `reason` = alasan keputusan efektif mengikuti urutan aturan dnsdist: `"whitelist"` \| `"blokir kustom"` \| `"cdb"` \| `"lolos"`. `blocked` yang lama (hanya `bool(found_main)`) DIPERBAIKI: kini mengikuti keputusan efektif (whitelist menang; blokir kustom cepat ikut terhitung; domain di custom-domains.txt yang belum ter-merge tampil tidak terblokir dengan `source` "Blacklist custom (belum ter-merge ke CDB)") |
 | GET | `/api/v1/logs?kind=dnsdist|unbound|bird|sync|audit&n=100` | login (`audit` → operator/admin) | `journalctl -u <service>` / laporan sync JSON / audit log (filter `user`, `action`, `from`, `to`, `offset`) |
 
 ### ACL — Klien dan ACL (tulis)
@@ -484,6 +488,133 @@ Entri kedaluwarsa tetap ada di DB tetapi TIDAK ditulis ke
 `whitelist.lua`. Setiap perubahan menulis ulang file + reload dnsdist +
 audit.
 
+### Blokir kustom cepat (Fitur 5)
+
+| Method | Path | Peran | Body |
+|---|---|---|---|
+| GET | `/api/v1/custom-block` | login | — |
+| POST | `/api/v1/custom-block` | operator | `{"domains":["situs-judi.example"]}` atau `{"text":"a.example\nb.example"}` (maks 1.000 domain/request) |
+| DELETE | `/api/v1/custom-block/{domain}` | operator | — |
+
+Mekanisme (JANGAN pakai `merge-blacklist.sh` di sini — rebuild CDB 10 jt
+record terlalu lambat untuk 1 domain):
+
+- File `/var/lib/dnsdist/custom-block.txt` (1 domain/baris, komentar `#`),
+  ditulis dashboard secara atomik (mode 644). Direktori
+  `/var/lib/dnsdist` butuh group `cegatan` + `g+w` supaya dashboard
+  (user `cegatan`) bisa menulis.
+- `dnsdist.conf` membaca file itu sebagai `SuffixMatchNode customBlock`
+  yang dicek SETELAH whitelist dan SEBELUM lookup CDB; cocok → tag yang
+  sama seperti hit CDB (`cegatan_block`) → jawaban sinkhole. Subdomain
+  ikut terblokir (suffix match).
+- Setiap tambah/hapus memanggil restart dnsdist (bukan reload SIGHUP)
+  + audit. Respons memuat `reload: {"ok","detail"}` dan hitungan
+  `added` / `skipped_duplicate` / `invalid`.
+- Beda dengan `custom-domains.txt`: file itu MASUK CDB lewat merge
+  (lambat, terjadwal); `custom-block.txt` TIDAK masuk CDB (cepat,
+  langsung). Uji DNS menampilkan alasan efektifnya (`reason`:
+  `"blokir kustom"`).
+
+### Dashboard gabungan — Semua Mesin (Fitur 1)
+
+Hanya bermakna di mesin UTAMA (satu-satunya yang punya
+`/etc/cegatan/peers.conf`). Lihat tabel "Tanpa login" untuk
+`GET /api/v1/peer-status` (token peer) dan tabel "Monitoring" untuk
+`GET /api/v1/peers` (login, cache 60 detik, timeout poll 5 detik).
+
+Setup per mesin: generate token acak (`openssl rand -hex 16`) → simpan
+di `/etc/cegatan/peer-token` mode **640 root:cegatan** (bukan 600:
+dashboard jalan sebagai user `cegatan` dan harus bisa membacanya; 600
+membuat endpoint peer-status selalu 503). Di UTAMA, isi
+`/etc/cegatan/peers.conf` (mode 640 root:cegatan) dengan satu section
+per peer (`name`, `url` dashboard `http://IP:8081`, `token` peer itu).
+Token dan peers.conf JANGAN masuk repo/GitHub.
+
+### Alert Telegram (Fitur 2)
+
+Sentral di mesin UTAMA: script `/opt/cegatan/scripts/alert-check.py`
+(stdlib saja) + systemd timer tiap 5 menit
+(`systemd/cegatan-alert-check.{service,timer}`).
+
+- Config: `/etc/cegatan/telegram.conf` (mode 600, root-only):
+  `[telegram] bot_token = … / chat_id = … /
+  serial_stale_hours = 2` (opsional).
+- On/off per jenis alert (opsional, default 1 = aktif):
+  `alert_sync`, `alert_serial`, `alert_dnstap`, `alert_services`,
+  `alert_peers`. Jenis yang dimatikan (0) tidak diperiksa dan tidak
+  memunculkan alert — termasuk tidak ada pesan "pulih" palsu saat
+  dimatikan (masalah kategori itu dikeluarkan dari state diam-diam).
+  Config dibaca ulang tiap run, jadi perubahan dari UI langsung
+  berlaku di run timer berikutnya tanpa restart.
+- Kondisi: (a) sync gagal (`last_sync_status` bukan ok/unchanged) atau
+  cek serial basi >2 jam atau serial tidak maju >`serial_stale_hours`;
+  (b) `aggregates.json` hilang/basi >120 detik (dnstap putus);
+  (c) service apapun down (`cegatan-dashboard`, `dnsdist`, `unbound`,
+  `bird`, `cegatan-dnstap-collector`); (d) peer offline / sync peer
+  gagal / serial peer tertinggal + sync peer basi >2 jam.
+- State: `/var/lib/cegatan/alerts-state.json` — alert HANYA saat
+  transisi (masalah muncul → ⚠️; masalah selesai → ✅), tanpa spam.
+- CLI: `--test` (kirim pesan uji), `--dry-run` (tampilkan masalah +
+  pesan yang AKAN dikirim, tanpa mengirim dan tanpa mengubah state).
+  Tanpa token/chat_id, checker tetap jalan (exit 0) tapi hanya mencatat
+  ke log.
+- CATATAN: serial Kominfo hanya naik beberapa kali sehari (teramati
+  26120701→26120703 dalam ~6 jam; serial 26120805 tidak berubah sejak
+  2026-12-08 23:05), jadi ambang default 2 jam bisa berisik — naikkan
+  `serial_stale_hours` bila alert serial terlalu sering.
+
+### Interface Bot Telegram di Dashboard (menu Telegram)
+
+Menu "Telegram" (bagian Sistem) di dashboard tiap mesin — HANYA
+bermakna penuh di mesin yang punya `telegram.conf` (semua mesin
+Cegatan setelah instalasi fitur ini; lihat "Alert Telegram" di atas
+untuk pengiriman alert per mesin).
+
+| Method | Path | Peran | Body |
+|---|---|---|---|
+| GET | `/api/v1/telegram` | login | Info bot live (`getMe`: username/nama/ID), config (token TIDAK PERNAH utuh — hanya status "terisi" + 4 karakter terakhir), state alert (masalah aktif), status timer alert-check, status daemon bot. Bila `telegram.conf` tidak bisa dibaca user dashboard, `config.readable=false` + pesan perbaikan izin. |
+| PUT | `/api/v1/telegram/config` | operator | `{"bot_token":"<baru, opsional — kosong = pertahankan>","chat_id":"<id-chat-tujuan>","serial_stale_hours":24,"alerts":{"sync":true,"serial":true,"dnstap":true,"services":true,"peers":true}}`. Validasi: token harus `<id>:<token>`; chat_id angka (boleh negatif untuk grup); ambang 1..168 jam. Tulis atomik ke `telegram.conf` (mode file dipertahankan); audit log TANPA nilai token. |
+| POST | `/api/v1/telegram/test` | operator | `{}` → jalankan `alert-check.py --test` sebagai user `cegatan`; jawab `{"sent":true/false,"output":"…","error":"…"}`. |
+
+Izin file: `telegram.conf` HARUS mode **640 root:cegatan** (seperti
+`peer-token`) supaya dashboard (user `cegatan`) bisa membaca dan
+menulisnya dari UI; 600 root-only membuat menu Telegram tidak bisa
+menampilkan config. Perbaiki dengan:
+`chgrp cegatan /etc/cegatan/telegram.conf && chmod 640 /etc/cegatan/telegram.conf`.
+
+### Bot Telegram — menu perintah (daemon)
+
+Daemon `scripts/telegram-bot.py` + `systemd/cegatan-telegram-bot.service`
+(long-polling `getUpdates`, BUKAN webhook — dashboard tidak publik).
+**HANYA jalan di SATU mesin per token** (biasanya mesin utama): satu
+token tidak boleh di-polling dua daemon (berebut update). Di mesin
+lain, file script + unit ikut ter-deploy tapi service DIBIARKAN
+DISABLED; aktifkan hanya bila mesin itu memakai token bot SENDIRI
+yang berbeda.
+
+- Config: `telegram.conf` yang sama (token + chat tujuan). Daemon
+  membaca ulang config tiap 30 detik — perubahan dari UI langsung
+  berlaku tanpa restart.
+- Keamanan: bot HANYA merespons `chat_id` di config; chat lain
+  diabaikan diam-diam (tanpa balasan).
+- Offset `getUpdates` disimpan di
+  `/var/lib/cegatan/telegram-bot-offset.json` (atomik). Start pertama
+  (tanpa file offset) membuang antrean update lama supaya tidak
+  membalas perintah basi sekaligus.
+- TIDAK BENTROK dengan `alert-check.py`: alert-check hanya memanggil
+  `sendMessage`, TIDAK PERNAH memanggil `getUpdates`.
+- Command (balasan Indonesia, ringkas, maks ~20 baris) + keyboard:
+  `/start` (sapaan + keyboard), `/status` (ringkasan 3 mesin: serial,
+  record, QPS, terblokir hari ini, service, sync — lokal + peer-status),
+  `/top` (top 10 domain terblokir hari ini), `/clients` (top 10 client),
+  `/sync` (detail sync + serial peer), `/qps` (QPS saat ini + rata-rata
+  / puncak 24 jam dari `qps_history` + total hari ini), `/alerts`
+  (masalah aktif dari `alerts-state.json`), `/help`.
+- CLI: `--self-test` (jalankan semua handler dengan data asli, cetak
+  balasan yang AKAN dikirim tanpa memanggil Bot API).
+- Generik: TIDAK ADA nilai hardcode (token, chat ID, hostname, IP,
+  ambang) di kode — semua dari config file, default kosong/nonaktif.
+
 ### RTBH
 
 | Method | Path | Peran | Body |
@@ -578,6 +709,21 @@ whitelist:add("contoh-sehat.example")  -- alasan operator
 Asumsi integrasi: `dnsdist.conf` memuat file ini dan memakai `whitelist`
 dalam aturan (mis. bila `whitelist:lookup(qname)` cocok → lewati cek
 blacklist). Entri kedaluwarsa tidak ditulis.
+
+### `/var/lib/dnsdist/custom-block.txt` (Fitur 5)
+
+```text
+# custom-block.txt -- ditulis dashboard Cegatan (menu Daftar Kustom).
+# 1 domain/baris; komentar diawali #. Subdomain ikut terblokir.
+contoh-judi.example
+situs-porno.example
+```
+
+Dibaca `dnsdist.conf` sebagai `SuffixMatchNode customBlock` SETELAH
+whitelist dan SEBELUM lookup CDB; cocok → tag `cegatan_block` → jawaban
+sinkhole. Perubahan berlaku setelah restart dnsdist (dashboard
+me-restart otomatis tiap tambah/hapus). File mode 644 (user `_dnsdist`
+harus bisa baca); direktori `/var/lib/dnsdist` group `cegatan` + `g+w`.
 
 ### `/etc/bird/rtbh-sources/custom.conf`
 

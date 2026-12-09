@@ -1,0 +1,12 @@
+# cegatan-alert-check.service -- pemeriksa kondisi + alert Telegram (oneshot)
+# Dijalankan tiap 5 menit oleh cegatan-alert-check.timer di mesin UTAMA.
+# Jalan sebagai root (baca /etc/cegatan/telegram.conf mode 600 + systemctl).
+[Unit]
+Description=Cegatan alert Telegram (cek kondisi + kirim bila ada transisi)
+After=network-online.target cegatan-dashboard.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/bin/python3 /opt/cegatan/scripts/alert-check.py

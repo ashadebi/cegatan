@@ -12,6 +12,11 @@ dengan yang dijelaskan di sini.
 > Cegatan memakai tool **`cdb` dari paket `tinycdb`** (`/usr/bin/cdb`)
 > dengan format input `+<len>,0:<domain>->`. Jangan pakai tool CDB lain
 > dengan format input berbeda — hasil dan formatnya tidak sama.
+>
+> **Catatan 7 Des 2026:** sync otomatis kini IXFR-first — hanya selisih
+> domain sejak serial terakhir, dengan fallback ke AXFR penuh (lihat
+> `docs/IXFR.md`). Dokumen ini tetap berlaku untuk jalur AXFR penuh
+> (parse zone, format CDB, verifikasi) dan untuk fallback IXFR.
 
 ---
 

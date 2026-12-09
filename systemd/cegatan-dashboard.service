@@ -28,7 +28,8 @@
 # dengan ReadWritePaths hanya ke jalur yang memang ditulis dashboard
 # (acl.conf + whitelist.lua di /etc/dnsdist, custom.conf RTBH,
 # custom-sources.json + cegatan.conf di /etc/cegatan, DB/backup/
-# sync-status di /var/lib/cegatan, log di /var/log/cegatan).
+# sync-status di /var/lib/cegatan, log di /var/log/cegatan,
+# custom-block.txt di /var/lib/dnsdist — Fitur 5, ditambah 9 Des 2026).
 # Bila dashboard butuh menulis jalur baru di luar daftar ini, service
 # akan gagal dengan "Read-only file system" -- tambahkan jalurnya ke
 # ReadWritePaths, jangan longgarkan ke ProtectSystem=true/penuh.
@@ -64,7 +65,7 @@ ProtectSystem=strict
 # di direktori itu (kominfo.conf, domains-isp.conf) tetap aman:
 # milik root mode 640 root:cegatan -- dashboard hanya bisa baca,
 # tidak bisa tulis.
-ReadWritePaths=/etc/dnsdist /etc/bird/rtbh-sources /etc/cegatan /var/lib/cegatan /var/log/cegatan
+ReadWritePaths=/etc/dnsdist /etc/bird/rtbh-sources /etc/cegatan /var/lib/cegatan /var/lib/dnsdist /var/log/cegatan
 ProtectHome=yes
 
 [Install]

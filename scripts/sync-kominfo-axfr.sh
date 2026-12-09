@@ -18,8 +18,16 @@
 #      Bandingkan dengan serial terakhir di serial_state_file
 #      (/var/lib/cegatan/kominfo-serial). HANYA bila serial berubah (atau
 #      flag --force) lanjut ke langkah 2 — jangan unduh ulang 1,7 GB buta-buta.
-#   2. AXFR lewat SSH: ssh ke slave, jalankan "dig +tcp axfr @127.0.0.1
-#      trustpositifkominfo" DI localhost slave, bawa file zone ke host relay (scp).
+#   2. Ambil data — IXFR dulu, AXFR sebagai fallback: ssh ke slave,
+#      jalankan "dig +tcp IXFR=<serial-terakhir> @127.0.0.1
+#      trustpositifkominfo" DI localhost slave, bawa file delta ke host
+#      relay (scp). Parse delta (scripts/ixfr-parse.awk), terapkan ke
+#      daftar lokal (hapus yang di-delete, tambah yang baru; daftar lokal
+#      di-backup dulu). Bila IXFR gagal / slave membalas AXFR penuh /
+#      serial terlalu tua (journal slave hanya ~1 perubahan terakhir) /
+#      delta tidak masuk akal — jatuh ke AXFR penuh: "dig +tcp axfr
+#      @127.0.0.1 trustpositifkominfo" lalu parse seperti dulu (langkah 3).
+#      Opsi --full memaksa AXFR penuh (lewati percobaan IXFR).
 #   3. Parse AXFR -> daftar domain bersih DI HOST RELAY (prosedur
 #      TERVERIFIKASI, 4 Des 2026): hanya record CNAME; buang owner IP;
 #      buang wildcard; strip suffix ".trustpositifkominfo."; lowercase;
@@ -46,7 +54,9 @@
 #
 # FLAG: --force (lewati cek serial, jalankan penuh),
 #       --check-only (laporkan serial + apakah sync akan jalan, keluar 0
-#       tanpa mengubah apa pun).
+#       tanpa mengubah apa pun),
+#       --full (paksa AXFR penuh, lewati percobaan IXFR; berguna bila
+#       daftar lokal dicurigai rusak dan ingin dibangun ulang dari nol).
 #
 # KONFIG /etc/cegatan/cegatan.conf:
 #   [relay] (utama untuk alur relay)
@@ -62,9 +72,9 @@
 #     appliance_host   host/IP appliance (WAJIB diisi installer, tanpa default)
 #     appliance_user   root
 #     appliance_ssh_key path key SSH ke appliance (kosong = key default)
-#     appliance_ssh_port port SSH appliance (default 22; WAJIB 2282 bila
-#                      sshd appliance hanya listen 2282 — mode sync
-#                      langsung dari appliance memakai self-SSH)
+#     appliance_ssh_port port SSH appliance (default 22; WAJIB diisi bila
+#                      sshd appliance hanya listen port non-standar —
+#                      mode sync langsung dari appliance memakai self-SSH)
 #     appliance_ssh_target target ssh lengkap (kosong = user@appliance_host)
 #     known_hosts_file /etc/cegatan/known_hosts (WAJIB ada, berisi
 #                      fingerprint host slave/appliance yang terverifikasi
@@ -111,11 +121,13 @@ source "$SCRIPT_DIR/lib/common.sh"
 NAME="sync-kominfo-axfr"
 FORCE=false
 CHECK_ONLY=false
+FULL=false
 while [ $# -gt 0 ]; do
     case "$1" in
         --force)      FORCE=true; shift ;;
         --check-only) CHECK_ONLY=true; shift ;;
-        *) echo "opsi tidak dikenal: $1 (pakai --force, --check-only)" >&2; exit 1 ;;
+        --full)       FULL=true; shift ;;
+        *) echo "opsi tidak dikenal: $1 (pakai --force, --check-only, --full)" >&2; exit 1 ;;
     esac
 done
 
@@ -138,6 +150,19 @@ RECORDS=""
 STATUS_WRITTEN=false
 TMPDIR_WORK=""
 STATUS_FILE="$WORK_DIR/sync-status.json"
+# Mode transfer yang dipakai run ini (ditulis ke status JSON + laporan):
+#   "" = belum ada transfer (unchanged/gagal sebelum fetch),
+#   "ixfr" = delta IXFR berhasil diterapkan,
+#   "axfr" = AXFR penuh (sync pertama / --full / tanpa serial terakhir),
+#   "axfr-fallback" = IXFR dicoba lalu jatuh ke AXFR penuh.
+MODE=""
+IXFR_OK=false
+N_ADD=0
+N_DELETE=0
+# ZONE_NEW diisi jalur AXFR (file zone penuh); jalur IXFR tidak punya
+# file zone penuh sehingga tetap kosong — pemakaian di bawah dijaga
+# dengan [ -n "$ZONE_NEW" ] supaya `set -u` tidak mati.
+ZONE_NEW=""
 
 iso_wib() { TZ="$CEGATAN_TZ" date '+%Y-%m-%dT%H:%M:%S+07:00'; }
 
@@ -173,7 +198,7 @@ write_status_json() {
     local st="$1"
     local content
     content="$(cat <<EOF
-{"source": "kominfo-slave", "zone": "$(json_escape "$ZONE")", "serial": $(jnum_or_null "$SERIAL_CURRENT"), "serial_checked_at": $(jstr_or_null "$SERIAL_CHECKED_AT"), "last_sync_at": $(jstr_or_null "$LAST_SYNC_AT"), "last_sync_status": "$(json_escape "$st")", "last_error": $(jstr_or_null "$LAST_ERROR"), "records": $(jnum_or_null "$RECORDS"), "slave_reachable": $(jbool "$SLAVE_REACHABLE"), "slave_host": "$(json_escape "$SLAVE_HOST")"}
+{"source": "kominfo-slave", "zone": "$(json_escape "$ZONE")", "serial": $(jnum_or_null "$SERIAL_CURRENT"), "serial_checked_at": $(jstr_or_null "$SERIAL_CHECKED_AT"), "last_sync_at": $(jstr_or_null "$LAST_SYNC_AT"), "last_sync_status": "$(json_escape "$st")", "last_error": $(jstr_or_null "$LAST_ERROR"), "records": $(jnum_or_null "$RECORDS"), "slave_reachable": $(jbool "$SLAVE_REACHABLE"), "slave_host": "$(json_escape "$SLAVE_HOST")", "mode": $(jstr_or_null "$MODE"), "delta_add": $(jnum_or_null "$N_ADD"), "delta_delete": $(jnum_or_null "$N_DELETE")}
 EOF
 )"
     mkdir -p "$(dirname "$STATUS_FILE")"
@@ -312,7 +337,8 @@ SCP_OPTS=(-O -o BatchMode=yes -o ConnectTimeout=30 -o StrictHostKeyChecking=yes 
 # (5 Des 2026) BUG DIPERBAIKI: appliance_ssh_port TIDAK PERNAH dibaca
 # sebelumnya — APPL_*_OPTS selalu tanpa -p/-P sehingga self-SSH ke
 # appliance gagal bila sshd appliance bukan di port 22 (mesin baru
-# hanya listen 2282). Kini dibaca dari [relay] appliance_ssh_port.
+# hanya listen port non-standar). Kini dibaca dari [relay]
+# appliance_ssh_port.
 APPL_SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=30 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS")
 [ -n "$APPLIANCE_SSH_KEY" ] && APPL_SSH_OPTS+=(-i "$APPLIANCE_SSH_KEY")
 [ -n "$APPLIANCE_SSH_PORT" ] && APPL_SSH_OPTS+=(-p "$APPLIANCE_SSH_PORT")
@@ -340,6 +366,176 @@ TMPDIR_WORK="$(mktemp -d "$WORK_DIR/.axfr-tmp.XXXXXX")"
 # unchanged/failed, supaya dashboard tidak kehilangan angka sync terakhir).
 LAST_SYNC_AT="$(prev_status_field last_sync_at)"
 RECORDS="$(prev_status_field records)"
+
+# ixfr_attempt — coba sync incremental via IXFR dari SERIAL_LAST.
+# Prasyarat: SERIAL_LAST tidak kosong, FULL=false, TMPDIR_WORK ada,
+#   DOMAINS_FILE (daftar lokal efektif) ada dan tidak kosong.
+# Alur:
+#   1. dig IXFR=<SERIAL_LAST> di slave -> file remote, tunggu trailer,
+#      scp ke relay.
+#   2. Parse dengan scripts/ixfr-parse.awk -> del/add + state.
+#   3. Validasi: STATUS harus ixfr; S_OLD harus == SERIAL_LAST;
+#      S_OPEN harus numerik (jadi SERIAL_CURRENT baru).
+#   4. STATUS=empty (serial sama, 0 perubahan) -> kembali 2
+#      (pemanggil laporkan unchanged).
+#      STATUS=axfr/malformed -> kembali 1 (fallback AXFR).
+#   5. Pagar delta: delete >50% daftar lama ATAU add >100% daftar lama
+#      -> delta tidak masuk akal, kembali 1 (fallback AXFR).
+#   6. Delta kosong (0 add + 0 delete) tapi serial berubah -> kembali 1.
+#   7. Backup daftar lokal, terapkan delta (comm + sort -m + uniq)
+#      -> DOMAINS_NEW; isi statistik; set IXFR_OK=true, MODE=ixfr.
+# Kode kembali: 0 = IXFR sukses (DOMAINS_NEW siap),
+#   1 = fallback ke AXFR, 2 = unchanged (delta kosong, serial sama).
+# TIDAK memanggil fail/die — semua kegagalan via kode kembali, dan
+# TIDAK mengubah DOMAINS_FILE (daftar efektif); hanya menulis DOMAINS_NEW.
+ixfr_attempt() {
+    local ixfr_remote ixfr_file ixfr_del ixfr_add ixfr_state
+    local st s_open s_old trailer_ok
+    local n_del_ok n_add_ok n_del_raw n_add_raw
+    local n_del_ip n_del_wild n_del_bad n_add_ip n_add_wild n_add_bad
+    local n_lama _try
+    local awk_script
+
+    awk_script="$SCRIPT_DIR/ixfr-parse.awk"
+    [ -f "$awk_script" ] || { log "IXFR: parser tidak ada ($awk_script) — fallback AXFR"; return 1; }
+    command -v awk >/dev/null 2>&1 || { log "IXFR: awk tidak ada — fallback AXFR"; return 1; }
+    [ -s "$DOMAINS_FILE" ] || { log "IXFR: daftar lokal kosong/tidak ada ($DOMAINS_FILE) — fallback AXFR"; return 1; }
+
+    ixfr_remote="/tmp/kominfo-ixfr-${SERIAL_LAST}.zone"
+    ixfr_file="$TMPDIR_WORK/ixfr.zone"
+    ixfr_del="$TMPDIR_WORK/ixfr.del"
+    ixfr_add="$TMPDIR_WORK/ixfr.add"
+    ixfr_state="$TMPDIR_WORK/ixfr.state"
+    : > "$ixfr_del"; : > "$ixfr_add"; : > "$ixfr_state"
+
+    log "IXFR: dig IXFR=$SERIAL_LAST di slave $SSH_TARGET"
+    if ! timeout 600 ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "dig +tcp +time=60 +tries=1 IXFR=$SERIAL_LAST $ZONE @127.0.0.1 > $ixfr_remote" 2>"$TMPDIR_WORK/ssh-ixfr.err"; then
+        log "IXFR: ssh dig gagal: $(head -c 300 "$TMPDIR_WORK/ssh-ixfr.err" | tr '\n' ' ') — fallback AXFR"
+        return 1
+    fi
+    # Tunggu trailer. File IXFR kecil (delta) sehingga dig selesai cepat;
+    # poll singkat (maks ~60 dtk) sudah cukup — tidak seperti AXFR 1,7 GB
+    # yang butuh poll 20 menit. Bila dig sudah berhenti tapi trailer belum
+    # ada -> IXFR gagal, fallback AXFR.
+    trailer_ok=false
+    for _try in $(seq 1 12); do
+        if timeout 60 ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "grep -q 'XFR size:' $ixfr_remote" 2>/dev/null; then
+            trailer_ok=true; break
+        fi
+        if ! timeout 60 ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "pgrep -x dig >/dev/null" 2>/dev/null; then
+            log "IXFR: dig di slave berhenti tapi trailer tidak ada — fallback AXFR"
+            return 1
+        fi
+        sleep 5
+    done
+    [ "$trailer_ok" = true ] || { log "IXFR: trailer tidak ditemukan setelah 60 dtk — fallback AXFR"; return 1; }
+    if ! timeout 600 scp "${SCP_OPTS[@]}" "$SSH_TARGET:$ixfr_remote" "$ixfr_file" 2>"$TMPDIR_WORK/scp-ixfr.err"; then
+        log "IXFR: scp gagal: $(head -c 300 "$TMPDIR_WORK/scp-ixfr.err" | tr '\n' ' ') — fallback AXFR"
+        return 1
+    fi
+    timeout 300 ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "rm -f $ixfr_remote" >/dev/null 2>&1 || true
+    [ -s "$ixfr_file" ] || { log "IXFR: file hasil kosong — fallback AXFR"; return 1; }
+    log "IXFR: file terunduh $(file_bytes "$ixfr_file") byte"
+
+    # --- Parse IXFR (state machine + ekstraksi domain, lihat ixfr-parse.awk) ---
+    if ! awk -v zone="$ZONE" -v del_out="$ixfr_del" -v add_out="$ixfr_add" \
+        -v state_out="$ixfr_state" -f "$awk_script" "$ixfr_file"; then
+        log "IXFR: parser awk gagal — fallback AXFR"
+        return 1
+    fi
+    st="$(state_get "$ixfr_state" STATUS)"
+    s_open="$(state_get "$ixfr_state" S_OPEN)"
+    s_old="$(state_get "$ixfr_state" S_OLD)"
+    n_del_ok="$(state_get_num "$ixfr_state" N_DEL_OK 0)"
+    n_add_ok="$(state_get_num "$ixfr_state" N_ADD_OK 0)"
+    n_del_raw="$(state_get_num "$ixfr_state" N_DEL_RAW 0)"
+    n_add_raw="$(state_get_num "$ixfr_state" N_ADD_RAW 0)"
+    n_del_ip="$(state_get_num "$ixfr_state" N_DEL_IP 0)"
+    n_del_wild="$(state_get_num "$ixfr_state" N_DEL_WILD 0)"
+    n_del_bad="$(state_get_num "$ixfr_state" N_DEL_BAD 0)"
+    n_add_ip="$(state_get_num "$ixfr_state" N_ADD_IP 0)"
+    n_add_wild="$(state_get_num "$ixfr_state" N_ADD_WILD 0)"
+    n_add_bad="$(state_get_num "$ixfr_state" N_ADD_BAD 0)"
+    log "IXFR: status=$st S_OPEN=$s_open S_OLD=$s_old add_ok=$n_add_ok del_ok=$n_del_ok"
+
+    case "$st" in
+        empty)
+            log "IXFR: delta kosong (serial sama) — unchanged"
+            return 2
+            ;;
+        axfr)
+            log "IXFR: slave membalas AXFR penuh (journal habis?) — fallback AXFR"
+            return 1
+            ;;
+        malformed)
+            log "IXFR: respons tidak bisa diparse — fallback AXFR"
+            return 1
+            ;;
+        ixfr) ;;
+        *)
+            log "IXFR: status parser tidak dikenal ($st) — fallback AXFR"
+            return 1
+            ;;
+    esac
+    # Rantai serial: delta harus mulai dari serial yang diminta.
+    if [ "$s_old" != "$SERIAL_LAST" ]; then
+        log "IXFR: S_OLD ($s_old) != serial yang diminta ($SERIAL_LAST) — fallback AXFR"
+        return 1
+    fi
+    if ! [[ "$s_open" =~ ^[0-9]+$ ]]; then
+        log "IXFR: S_OPEN tidak numerik ($s_open) — fallback AXFR"
+        return 1
+    fi
+    # Delta kosong tapi serial berubah: jangan percaya, fallback AXFR.
+    if [ "$n_add_ok" -eq 0 ] && [ "$n_del_ok" -eq 0 ]; then
+        log "IXFR: delta kosong tapi serial berubah ($SERIAL_LAST -> $s_open) — fallback AXFR"
+        return 1
+    fi
+
+    # --- Pagar delta (sebelum diterapkan) ---
+    n_lama="$(wc -l < "$DOMAINS_FILE")"
+    if [ $(( n_del_ok * 2 )) -gt "$n_lama" ] || [ "$n_add_ok" -gt "$n_lama" ]; then
+        log "IXFR: delta tidak masuk akal (add=$n_add_ok delete=$n_del_ok vs lama=$n_lama) — fallback AXFR"
+        return 1
+    fi
+
+    # --- Backup daftar lokal, terapkan delta ---
+    cp -a "$DOMAINS_FILE" "$DOMAINS_FILE.bak-$(stamp_wib)" 2>/dev/null || true
+    prune_backups "$DOMAINS_FILE.bak-" 2
+    DOMAINS_NEW="$TMPDIR_WORK/domains.new"
+    sort -u "$ixfr_del" -o "$TMPDIR_WORK/ixfr.del.sorted"
+    sort -u "$ixfr_add" -o "$TMPDIR_WORK/ixfr.add.sorted"
+    # comm butuh input terurut; daftar lokal ditulis terurut (sort -u),
+    # tapi verifikasi dulu — bila tidak terurut, sort ulang.
+    if sort -c "$DOMAINS_FILE" 2>/dev/null; then
+        cp "$DOMAINS_FILE" "$TMPDIR_WORK/kominfo.sorted"
+    else
+        log "IXFR: daftar lokal tidak terurut — sort dulu"
+        sort -u "$DOMAINS_FILE" -o "$TMPDIR_WORK/kominfo.sorted"
+    fi
+    comm -23 "$TMPDIR_WORK/kominfo.sorted" "$TMPDIR_WORK/ixfr.del.sorted" > "$TMPDIR_WORK/no_del.txt"
+    sort -m "$TMPDIR_WORK/no_del.txt" "$TMPDIR_WORK/ixfr.add.sorted" | uniq > "$DOMAINS_NEW"
+    [ -s "$DOMAINS_NEW" ] || { log "IXFR: hasil apply-delta kosong — fallback AXFR"; return 1; }
+
+    # --- Statistik untuk pagar/laporan (nama sama seperti jalur AXFR) ---
+    N_ADD="$n_add_ok"
+    N_DELETE="$n_del_ok"
+    N_TERIMA="$(wc -l < "$DOMAINS_NEW")"
+    N_BARU="$N_TERIMA"
+    N_MASUK=$(( n_del_raw + n_add_raw ))
+    N_TOLAK_IP=$(( n_del_ip + n_add_ip ))
+    N_TOLAK_WILDCARD=$(( n_del_wild + n_add_wild ))
+    N_TOLAK_RUSAK=$(( n_del_bad + n_add_bad ))
+    SHA_DOMAINS="$(sha256_file "$DOMAINS_NEW")"
+    if [ "$s_open" != "$SERIAL_CURRENT" ]; then
+        log "IXFR: serial IXFR ($s_open) != serial hasil cek ($SERIAL_CURRENT) — pakai serial IXFR"
+        SERIAL_CURRENT="$s_open"
+    fi
+    MODE="ixfr"
+    IXFR_OK=true
+    log "IXFR: delta diterapkan (add=$N_ADD delete=$N_DELETE, total baru=$N_TERIMA)"
+    return 0
+}
 
 # --- 1. Cek serial SOA di slave ---
 # Query DNS langsung (tanpa allow-transfer); fallback via SSH ke slave.
@@ -415,7 +611,49 @@ fi
 
 [ "$FORCE" = true ] && log "mode --force: cek serial dilewati, jalankan sync penuh"
 
-# --- 2. AXFR lewat SSH: dig di slave, bawa file zone ke host relay (scp) ---
+# --- 2. Ambil data: coba IXFR dulu, fallback AXFR penuh ---
+# Journal slave hanya menyimpan ~1 perubahan terakhir (terbukti 7 Des
+# 2026: IXFR 1 serial ke belakang jalan, 2 serial ke belakang jatuh ke
+# AXFR). Karena zone hanya berubah ~1-3x sehari, IXFR dari SERIAL_LAST
+# biasanya berhasil; bila gagal/serial terlalu tua, jatuh ke AXFR penuh
+# (tidak ada ruginya — jalur AXFR yang sama seperti sebelumnya).
+IXFR_OK=false
+IXFR_RC=0
+if [ -n "$SERIAL_LAST" ] && [ "$FULL" = false ]; then
+    log "coba IXFR dari serial $SERIAL_LAST"
+    ixfr_attempt || IXFR_RC=$?
+    if [ "$IXFR_RC" -eq 2 ]; then
+        # Delta kosong + serial sama (terjadi dengan --force): unchanged.
+        LAST_ERROR=""
+        write_status_json "unchanged" || true
+        write_report "$NAME" "$(cat <<EOF
+$(json_kv_str "waktu_mulai_wib" "$START_WIB")
+$(json_kv_str "waktu_selesai_wib" "$(now_wib)")
+$(json_kv_str "status" "unchanged")
+$(json_kv_num "serial" "$SERIAL_CURRENT")
+$(json_kv_str "slave_host" "$SLAVE_HOST")
+$(json_kv_bool "slave_reachable" "$SLAVE_REACHABLE")
+$(json_kv_str "alasan" "IXFR delta kosong, serial sama")
+$(json_kv_num "records" "$RECORDS")
+$(json_kv_str "mode" "$MODE")
+  "exit_code": 0
+EOF
+)"
+        log "== $NAME selesai: unchanged (IXFR delta kosong, serial $SERIAL_CURRENT) =="
+        exit "$EXIT_OK"
+    fi
+    # IXFR_RC 0 = sukses (IXFR_OK=true, MODE=ixfr); 1 = fallback AXFR.
+fi
+if [ "$IXFR_OK" = false ]; then
+    if [ -n "$SERIAL_LAST" ] && [ "$FULL" = false ]; then
+        MODE="axfr-fallback"
+    else
+        MODE="axfr"
+    fi
+
+# --- 2a. AXFR lewat SSH: dig di slave, bawa file zone ke host relay (scp) ---
+# (Blok di bawah ini TIDAK di-indent ulang — sengaja, supaya diff minimal
+# dan logika AXFR yang sudah terverifikasi tidak berubah satu baris pun.)
 ZONE_NEW="$TMPDIR_WORK/zone.new"
 DOMAINS_NEW="$TMPDIR_WORK/domains.new"
 REJECTED_SAMPLE="$TMPDIR_WORK/rejected.sample"
@@ -535,6 +773,10 @@ if [ "$N_TOLAK_RUSAK" -gt 0 ]; then
     head -10 "$REJECTED_SAMPLE" | while IFS= read -r line; do log "  ditolak: $line"; done
 fi
 
+fi
+# (Akhir jalur AXFR penuh — bila IXFR sukses, blok di atas dilewati dan
+# DOMAINS_NEW + statistik sudah diisi ixfr_attempt.)
+
 # --- Pagar jumlah domain vs sync terakhir ---
 # Baseline: jumlah records sync terakhir (dari status JSON). Tanpa
 # baseline, guard dilewati. (CDB TIDAK lagi dibangun di host relay, jadi
@@ -587,7 +829,11 @@ if [ -n "$FLOOR_REASON" ] || [ "$guard_rc" -ne 0 ]; then
     fi
     log "DITAHAN: $HELD_REASON"
     LAST_ERROR="$HELD_REASON"
-    cp "$ZONE_NEW" "$ZONE_FILE.held-$(stamp_wib)" 2>/dev/null || true
+    # ZONE_NEW hanya ada di jalur AXFR (jalur IXFR tidak punya file zone
+    # penuh — kominfo.zone terakhir tetap dari sync AXFR sebelumnya).
+    if [ -n "$ZONE_NEW" ] && [ -s "$ZONE_NEW" ]; then
+        cp "$ZONE_NEW" "$ZONE_FILE.held-$(stamp_wib)" 2>/dev/null || true
+    fi
     cp "$DOMAINS_NEW" "$DOMAINS_FILE.held-$(stamp_wib)" 2>/dev/null || true
     # (M19) Rotasi hold: simpan maksimal 2 hold terakhir (zone 1,7 GB
     # per hold — tanpa rotasi disk penuh dalam hitungan hari).
@@ -612,6 +858,9 @@ $(json_kv_num "records" "$N_BARU")
 $(json_kv_num "penurunan_persen" "$DROP_PCT")
 $(json_kv_num "jaccard_persen" "$JACCARD_PCT")
 $(json_kv_str "sha256_domain" "$SHA_DOMAINS")
+$(json_kv_str "mode" "$MODE")
+$(json_kv_num "delta_add" "$N_ADD")
+$(json_kv_num "delta_delete" "$N_DELETE")
   "exit_code": 2
 EOF
 )"
@@ -657,8 +906,12 @@ log "merge di appliance selesai — CDB efektif baru sudah aktif (dnsdist reload
 # kedua swap sukses (bila swap gagal, serial lama tetap sehingga run
 # berikutnya mengulang sync, bukan mengira sudah sinkron).
 mkdir -p "$(dirname "$ZONE_FILE")" "$(dirname "$DOMAINS_FILE")" "$(dirname "$SERIAL_STATE_FILE")"
-cp "$ZONE_NEW" "$ZONE_FILE.tmp.$$"
-atomic_swap "$ZONE_FILE.tmp.$$" "$ZONE_FILE"
+# ZONE_NEW hanya ada di jalur AXFR; jalur IXFR tidak menimpa kominfo.zone
+# (file zone penuh terakhir tetap dari sync AXFR sebelumnya).
+if [ -n "$ZONE_NEW" ] && [ -s "$ZONE_NEW" ]; then
+    cp "$ZONE_NEW" "$ZONE_FILE.tmp.$$"
+    atomic_swap "$ZONE_FILE.tmp.$$" "$ZONE_FILE"
+fi
 cp "$DOMAINS_NEW" "$DOMAINS_FILE.tmp.$$"
 atomic_swap "$DOMAINS_FILE.tmp.$$" "$DOMAINS_FILE"
 log "daftar domain efektif diperbarui secara atomik: $DOMAINS_FILE ($N_TERIMA domain)"
@@ -690,6 +943,9 @@ $(json_kv_num "jaccard_persen" "$JACCARD_PCT")
 $(json_kv_str "sha256_domain" "$SHA_DOMAINS")
 $(json_kv_str "status_file" "$STATUS_FILE")
 $(json_kv_str "merge_appliance" "$MERGE_HASIL")
+$(json_kv_str "mode" "$MODE")
+$(json_kv_num "delta_add" "$N_ADD")
+$(json_kv_num "delta_delete" "$N_DELETE")
   "exit_code": 0
 EOF
 )"

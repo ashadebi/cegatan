@@ -18,6 +18,7 @@ SIGHUP membunuh dnsdist 1.7.3 --supervised). Lihat API.md.
 
 import configparser
 import hashlib
+import hmac
 import ipaddress
 import json
 import os
@@ -33,6 +34,8 @@ import tempfile
 import time
 import traceback
 import urllib.parse
+import urllib.request
+import urllib.error
 from datetime import datetime, timedelta, timezone
 
 from . import auth, collectors
@@ -42,6 +45,40 @@ from .db import row_to_dict
 SINKHOLE_DOMAIN = "lamanlabuh.aduankonten.id"
 RTBH_NEXTHOP = "192.0.2.1"
 DEFAULT_COMMUNITY = "65001:666"
+
+# Blokir kustom cepat (Fitur 5): 1 domain/baris di
+# /var/lib/dnsdist/custom-block.txt, dibaca dnsdist.conf sebagai
+# SuffixMatchNode SETELAH whitelist dan SEBELUM lookup CDB.
+CUSTOM_BLOCK_DEFAULT = "/var/lib/dnsdist/custom-block.txt"
+# Token peer (Fitur 1): /etc/cegatan/peer-token (mode 640 root:cegatan —
+# HARUS bisa dibaca user cegatan yang menjalankan dashboard; 600
+# root-only membuat endpoint peer-status tidak bisa membaca tokennya).
+PEER_TOKEN_DEFAULT = "/etc/cegatan/peer-token"
+# Daftar peer (Fitur 1, hanya dipakai mesin utama): /etc/cegatan/peers.conf
+# (mode 640 root:cegatan — berisi token peer mesin lain).
+PEERS_CONF_DEFAULT = "/etc/cegatan/peers.conf"
+# Cache poll peer (Fitur 1): hasil /api/v1/peers di-cache 60 detik supaya
+# tiap buka halaman "Semua Mesin" tidak memanggil peer via HTTP lagi.
+PEERS_CACHE_TTL = 60
+_PEERS_CACHE = {"ts": 0.0, "data": None}
+# Interface bot Telegram (dashboard): telegram.conf berisi bot_token +
+# chat_id + serial_stale_hours + on/off per jenis alert. File HARUS bisa
+# dibaca user cegatan (mode 640 root:cegatan, seperti peer-token);
+# 600 root-only membuat dashboard tidak bisa membaca/menulisnya.
+TELEGRAM_CONF_DEFAULT = "/etc/cegatan/telegram.conf"
+ALERTS_STATE_DEFAULT = "/var/lib/cegatan/alerts-state.json"
+ALERT_CHECK_SCRIPT_DEFAULT = "/opt/cegatan/scripts/alert-check.py"
+# Jenis alert (kunci masalah -> kategori): sync_failed/sync_not_running
+# -> sync; serial_stale -> serial; dnstap_* -> dnstap; service_* ->
+# services; peer_* -> peers. Kunci alert_<kategori> di telegram.conf.
+TELEGRAM_ALERT_CATEGORIES = ("sync", "serial", "dnstap", "services", "peers")
+TELEGRAM_ALERT_LABELS = {
+    "sync": "Sync gagal / tidak jalan",
+    "serial": "Serial tidak maju",
+    "dnstap": "Log per query (dnstap) putus",
+    "services": "Service down",
+    "peers": "Peer bermasalah",
+}
 
 _DOMAIN_RE = re.compile(
     r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"
@@ -665,6 +702,352 @@ def read_top_blocked(config, range_key):
                 "cegatan-dnstap-collector versi terbaru jalan)")
     return {"range": range_key, "date": today, "total": total,
             "domains": domains_out, "note": note}
+
+
+def _read_daily_clients_file(path):
+    """Baca satu file hitungan klien harian -> ({ip: {total, blocked}}, date).
+
+    Kembalikan ({}, None) bila file tidak ada / tidak valid."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError):
+        return {}, None
+    if not isinstance(raw, dict):
+        return {}, None
+    clients = raw.get("clients")
+    if not isinstance(clients, dict):
+        return {}, None
+    out = {}
+    for ip, counts in clients.items():
+        if not isinstance(counts, dict):
+            continue
+        try:
+            out[str(ip)] = {"total": int(counts.get("total", 0)),
+                            "blocked": int(counts.get("blocked", 0))}
+        except (TypeError, ValueError):
+            continue
+    date = raw.get("date") if isinstance(raw.get("date"), str) else None
+    return out, date
+
+
+def read_top_clients(config, range_key):
+    """Klien teratas: query terbanyak + terblokir terbanyak per IP.
+
+    Sumber: clients-daily.json + arsip clients-YYYY-MM-DD.json di
+    direktori yang sama dengan dnstap_aggregates (ditulis
+    cegatan-dnstap-collector tiap 30 detik; arsip 7 hari terakhir).
+    today = hari ini saja (WIB); 7d = jumlah 7 hari terakhir (hari ini
+    + 6 arsip). Mengembalikan {"range", "date", "total", "blocked",
+    "by_total": [{client, total, blocked, pct}], "by_blocked": [...],
+    "note"} — masing-masing top 20 (by_total urut total desc, by_blocked
+    urut blocked desc). Bila file harian belum ada, list kosong + note.
+    """
+    today = datetime.now(timezone(timedelta(hours=7))).strftime("%Y-%m-%d")
+    agg_path = config.get("paths", "dnstap_aggregates",
+                          "/var/lib/cegatan/dnstap/aggregates.json")
+    base_dir = os.path.dirname(agg_path) or "/var/lib/cegatan/dnstap"
+    merged = {}
+    files_read = 0
+    if range_key == "7d":
+        base_date = datetime.now(timezone(timedelta(hours=7))).date()
+        for back in range(7):
+            day = (base_date - timedelta(days=back)).strftime("%Y-%m-%d")
+            if back == 0:
+                clients, date = _read_daily_clients_file(
+                    os.path.join(base_dir, "clients-daily.json"))
+                if date != day:
+                    clients = {}
+            else:
+                clients, _d = _read_daily_clients_file(
+                    os.path.join(base_dir, "clients-%s.json" % day))
+            if clients:
+                files_read += 1
+            for ip, counts in clients.items():
+                cur = merged.get(ip, {"total": 0, "blocked": 0})
+                cur["total"] += counts["total"]
+                cur["blocked"] += counts["blocked"]
+                merged[ip] = cur
+    else:
+        clients, date = _read_daily_clients_file(
+            os.path.join(base_dir, "clients-daily.json"))
+        if date == today:
+            merged = clients
+            files_read = 1
+    total = sum(c["total"] for c in merged.values())
+    blocked = sum(c["blocked"] for c in merged.values())
+
+    def _row(ip, counts):
+        return {"client": ip, "total": counts["total"],
+                "blocked": counts["blocked"],
+                "pct": (round(counts["total"] / total * 100, 1)
+                        if total else 0.0),
+                "blocked_pct": (round(counts["blocked"] / blocked * 100, 1)
+                                if blocked else 0.0)}
+
+    by_total = [_row(ip, c) for ip, c in
+                sorted(merged.items(),
+                       key=lambda kv: (-kv[1]["total"], kv[0]))[:20]]
+    by_blocked = [_row(ip, c) for ip, c in
+                  sorted(merged.items(),
+                         key=lambda kv: (-kv[1]["blocked"], kv[0]))[:20]
+                  if c["blocked"] > 0]
+    note = None
+    if files_read == 0:
+        note = ("belum ada hitungan klien harian — collector dnstap belum "
+                "menulis clients-daily.json (pastikan "
+                "cegatan-dnstap-collector versi terbaru jalan)")
+    return {"range": range_key, "date": today, "total": total,
+            "blocked": blocked, "by_total": by_total,
+            "by_blocked": by_blocked, "note": note}
+
+
+def read_query_log(config, domain="", client="", blocked=None, limit=100):
+    """Cari query terakhir di query-log.jsonl (terbaru dulu).
+
+    Filter: domain = substring (case-insensitive) pada domain; client =
+    IP persis; blocked = True (hanya terblokir) / False (hanya lolos) /
+    None (semua). Dibaca dari AKHIR file ke awal (terbaru dulu) dan
+    berhenti segera setelah `limit` cocok — jadi pencarian query terbaru
+    tetap cepat walau file 50000 baris. Mengembalikan {"items", "scanned",
+    "matched", "file_lines", "file_size", "note"}.
+    """
+    # Jalur diturunkan dari direktori aggregates.json (sama seperti
+    # blocked-daily.json / clients-daily.json): collector menulis
+    # query-log.jsonl di direktori yang sama dengan aggregates.json.
+    agg_path = config.get("paths", "dnstap_aggregates",
+                          "/var/lib/cegatan/dnstap/aggregates.json")
+    base_dir = os.path.dirname(agg_path) or "/var/lib/cegatan/dnstap"
+    path = os.path.join(base_dir, "query-log.jsonl")
+    domain = (domain or "").strip().lower()
+    client = (client or "").strip()
+    limit = max(1, min(int(limit or 100), 500))
+    try:
+        st = os.stat(path)
+        file_size = st.st_size
+    except OSError:
+        return {"items": [], "scanned": 0, "matched": 0, "file_lines": 0,
+                "file_size": 0,
+                "note": "log query belum tersedia — collector dnstap belum "
+                        "menulis query-log.jsonl (pastikan "
+                        "cegatan-dnstap-collector versi terbaru jalan)"}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return {"items": [], "scanned": 0, "matched": 0, "file_lines": 0,
+                "file_size": file_size,
+                "note": "log query tidak bisa dibaca (periksa log server)"}
+    items = []
+    scanned = 0
+    for line in reversed(lines):
+        if len(items) >= limit:
+            break
+        scanned += 1
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        if domain and domain not in str(entry.get("domain", "")).lower():
+            continue
+        if client and str(entry.get("client", "")) != client:
+            continue
+        if blocked is True and entry.get("blocked") is not True:
+            continue
+        if blocked is False and entry.get("blocked") is not False:
+            continue
+        items.append({
+            "ts": entry.get("ts", ""),
+            "client": entry.get("client", ""),
+            "domain": entry.get("domain", ""),
+            "qtype": entry.get("qtype", ""),
+            "blocked": bool(entry.get("blocked", False)),
+        })
+    return {"items": items, "scanned": scanned, "matched": len(items),
+            "file_lines": len(lines), "file_size": file_size, "note": None}
+
+
+def _suffix_in_set(domain, domain_set):
+    """True bila domain ATAU salah satu suffix induknya ada di set.
+
+    Pencocokan suffix seperti dnsdist/CDB: sub.pornhub.com cocok oleh
+    pornhub.com. Label tunggal (TLD) tidak dicek."""
+    labels = (domain or "").lower().strip().rstrip(".").split(".")
+    for i in range(len(labels) - 1):
+        if ".".join(labels[i:]) in domain_set:
+            return True
+    return False
+
+
+def _whitelist_domains(config):
+    """Domain whitelist EFEKTIF dari whitelist.lua (yang dibaca dnsdist).
+
+    Parse baris whitelist:add("domain") — file ini yang ditulis dashboard
+    dari tabel whitelist DB (entri kedaluwarsa tidak ditulis). Bila file
+    tidak ada / tidak bisa dibaca -> set kosong."""
+    path = config.get("paths", "whitelist", "/etc/dnsdist/whitelist.lua")
+    out = set()
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                m = re.search(r'whitelist:add\("([^"]+)"\)', line)
+                if m:
+                    out.add(m.group(1).lower())
+    except OSError:
+        pass
+    return out
+
+
+def _read_custom_block(config):
+    """Baca daftar blokir kustom cepat (1 domain/baris, terurut).
+
+    Kembalikan list domain (sudah lowercase + tervalidasi). File tidak
+    ada -> list kosong (bukan error)."""
+    path = config.get("paths", "custom_block", CUSTOM_BLOCK_DEFAULT)
+    out = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                cand = line.strip().lower().rstrip(".")
+                if not cand or cand.startswith("#"):
+                    continue
+                try:
+                    out.append(validate_domain(cand))
+                except ApiError:
+                    continue
+    except OSError:
+        return []
+    return sorted(set(out))
+
+
+def _write_custom_block(config, domains):
+    """Tulis ulang daftar blokir kustom (atomik, mode 644 — harus bisa
+    dibaca user _dnsdist saat dnsdist load)."""
+    path = config.get("paths", "custom_block", CUSTOM_BLOCK_DEFAULT)
+    lines = [
+        "# custom-block.txt -- ditulis dashboard Cegatan (menu Daftar Kustom).",
+        "# 1 domain per baris. Dicek dnsdist SETELAH whitelist dan SEBELUM",
+        "# lookup CDB (SuffixMatchNode customBlock di dnsdist.conf).",
+        "# Berlaku setelah restart dnsdist (dashboard melakukannya tiap",
+        "# perubahan). Baris # adalah komentar.",
+    ]
+    lines.extend(sorted(set(domains)))
+    atomic_write(path, "\n".join(lines) + "\n", mode=0o644)
+
+
+# ------------------------------------------------------------- peer (Fitur 1)
+def peer_status_data(config):
+    """Ringkasan mesin ini untuk dashboard gabungan (tanpa butuh login).
+
+    Dipakai endpoint /api/v1/peer-status (dijaga token peer) dan entri
+    lokal /api/v1/peers. Field: name (hostname), ts, serial, records,
+    last_sync_status, last_sync_at, qps, blocked_qps, blocked_today,
+    services (status tiap layanan), dnsdist/unbound/bird (status)."""
+    snap = collectors.collect_all(config)
+    dnstap = read_dnstap_aggregates(config)
+    sync = read_sync_status(config)
+    tb = read_top_blocked(config, "today")
+    qps = blocked_qps = None
+    if dnstap.get("available"):
+        if isinstance(dnstap.get("qps"), (int, float)):
+            qps = float(dnstap["qps"])
+        if isinstance(dnstap.get("blocked_qps"), (int, float)):
+            blocked_qps = float(dnstap["blocked_qps"])
+    services = {}
+    for name, s in (snap.get("services") or {}).items():
+        if isinstance(s, dict):
+            services[name] = s.get("status")
+        else:
+            services[name] = s
+    return {
+        "name": socket.gethostname(),
+        "ts": snap.get("ts"),
+        "online": True,
+        "serial": sync.get("serial"),
+        "records": sync.get("records"),
+        "last_sync_status": sync.get("last_sync_status"),
+        "last_sync_at": sync.get("last_sync_at"),
+        "serial_checked_at": sync.get("serial_checked_at"),
+        "qps": qps,
+        "blocked_qps": blocked_qps,
+        "blocked_today": tb.get("total"),
+        "services": services,
+        "dnsdist": (snap.get("dnsdist") or {}).get("status"),
+        "unbound": (snap.get("unbound") or {}).get("status"),
+        "bird": (snap.get("bird") or {}).get("status"),
+    }
+
+
+def check_peer_token(config, token):
+    """Validasi token peer (header X-Peer-Token) terhadap
+    /etc/cegatan/peer-token. Kembalikan (True, '') atau (False, alasan)."""
+    path = config.get("paths", "peer_token", PEER_TOKEN_DEFAULT)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            stored = fh.read().strip()
+    except OSError:
+        return False, "peer-token belum dikonfigurasi di mesin ini"
+    if not stored:
+        return False, "peer-token belum dikonfigurasi di mesin ini"
+    if not token or not hmac.compare_digest(token, stored):
+        return False, "token peer tidak valid"
+    return True, ""
+
+
+def _read_peers_conf(config):
+    """Baca /etc/cegatan/peers.conf (INI): satu section per peer.
+
+    Format per section: name (label tampilan), url (dashboard peer,
+    mis. http://<IP-MANAJEMEN>:8081), token (token peer mesin itu).
+    Kembalikan list {id, name, url, token}. File tidak ada -> []."""
+    path = config.get("paths", "peers_conf", PEERS_CONF_DEFAULT)
+    parser = configparser.ConfigParser()
+    try:
+        with open(path, encoding="utf-8") as fh:
+            parser.read_file(fh)
+    except (OSError, configparser.Error):
+        return []
+    out = []
+    for section in parser.sections():
+        url = (parser.get(section, "url", fallback="") or "").strip()
+        token = (parser.get(section, "token", fallback="") or "").strip()
+        name = (parser.get(section, "name", fallback="") or "").strip()
+        if not url or not token:
+            continue
+        out.append({"id": section, "name": name or section,
+                    "url": url, "token": token})
+    return out
+
+
+def _poll_peer(peer, timeout=5):
+    """GET /api/v1/peer-status ke satu peer (token di header).
+
+    Sukses -> dict peer-status + id/name/url/online=True. Gagal ->
+    dict online=False + error (tanpa exception)."""
+    url = peer["url"].rstrip("/") + "/api/v1/peer-status"
+    req = urllib.request.Request(url)
+    req.add_header("X-Peer-Token", peer["token"])
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8", "replace"))
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, dict):
+            raise ValueError("respons peer bukan JSON yang valid")
+        data["id"] = peer["id"]
+        data["name"] = peer["name"]
+        data["url"] = peer["url"]
+        data["online"] = True
+        data["local"] = False
+        return data
+    except Exception as exc:  # noqa: BLE001
+        return {"id": peer["id"], "name": peer["name"], "url": peer["url"],
+                "online": False, "local": False,
+                "error": str(exc)[:200]}
 
 
 def read_sync_status(config):
@@ -1303,6 +1686,328 @@ class API:
         if range_key not in ("today", "7d"):
             range_key = "today"
         return 200, read_top_blocked(self.config, range_key), None
+
+    def top_clients(self, user, query):
+        """Klien teratas: query terbanyak + terblokir terbanyak per IP.
+
+        GET /api/v1/top-clients?range=today|7d (default today).
+        today = hitungan hari ini (WIB) dari clients-daily.json yang
+        ditulis cegatan-dnstap-collector; 7d = jumlah 7 file harian
+        terakhir. Kembalikan by_total + by_blocked (top 20 masing-masing)
+        + total + total terblokir. Bila collector belum menulis file
+        harian (versi lama / belum ada data), list kosong + note.
+        """
+        self._need_login(user)
+        try:
+            range_key = (query.get("range", ["today"])[0] or "today")
+        except (AttributeError, TypeError, IndexError):
+            range_key = "today"
+        range_key = str(range_key).strip().lower()
+        if range_key not in ("today", "7d"):
+            range_key = "today"
+        return 200, read_top_clients(self.config, range_key), None
+
+    def query_log(self, user, query):
+        """Cari query terakhir di query-log.jsonl (terbaru dulu).
+
+        GET /api/v1/query-log?domain=<substring>&client=<ip>
+        &blocked=true|false&limit=<1..500> (default 100).
+        domain = substring case-insensitive; client = IP persis;
+        blocked = true (hanya terblokir) / false (hanya lolos).
+        Dibaca dari akhir file dan berhenti setelah `limit` cocok.
+        """
+        self._need_login(user)
+        domain = (query.get("domain", [""])[0] or "")
+        client = (query.get("client", [""])[0] or "")
+        blocked_raw = (query.get("blocked", [""])[0] or "").strip().lower()
+        if blocked_raw in ("true", "1", "ya"):
+            blocked = True
+        elif blocked_raw in ("false", "0", "tidak"):
+            blocked = False
+        else:
+            blocked = None
+        try:
+            limit = int(query.get("limit", ["100"])[0] or 100)
+        except (ValueError, TypeError):
+            raise ApiError(400, "parameter limit harus angka")
+        limit = max(1, min(limit, 500))
+        return 200, read_query_log(self.config, domain, client, blocked,
+                                   limit), None
+
+    def peers(self, user):
+        """Semua mesin: entri lokal + peer dari /etc/cegatan/peers.conf.
+
+        GET /api/v1/peers (butuh login). Peer di-poll server-side via
+        /api/v1/peer-status (token peer, timeout 5 detik); hasil di-cache
+        60 detik (PEERS_CACHE_TTL). Peer yang tak terjangkau -> online
+        False + error (bukan gagal total). Bila peers.conf tidak ada,
+        hanya entri lokal yang dikembalikan.
+        """
+        self._need_login(user)
+        now = time.monotonic()
+        cached = _PEERS_CACHE.get("data")
+        if cached is not None and now - _PEERS_CACHE.get("ts", 0) < PEERS_CACHE_TTL:
+            return 200, cached, None
+        entries = []
+        local = peer_status_data(self.config)
+        local["id"] = "utama"
+        local["name"] = "Mesin ini (utama)"
+        local["local"] = True
+        local["url"] = "http://%s:%d" % (
+            self.config.get("server", "listen", "127.0.0.1"),
+            self.config.getint("server", "port", 8080))
+        entries.append(local)
+        for peer in _read_peers_conf(self.config):
+            entries.append(_poll_peer(peer))
+        out = {"peers": entries,
+               "cached_at": datetime.now(timezone.utc).isoformat()}
+        _PEERS_CACHE["ts"] = now
+        _PEERS_CACHE["data"] = out
+        return 200, out, None
+
+    # -- Telegram (interface bot + alert) ---------------------------
+    def _telegram_paths(self):
+        """(telegram.conf, alerts-state.json, alert-check.py)."""
+        conf = self.config.get("paths", "telegram_conf",
+                               TELEGRAM_CONF_DEFAULT)
+        state = self.config.get("paths", "alerts_state",
+                                ALERTS_STATE_DEFAULT)
+        script = self.config.get("paths", "alert_check_script",
+                                 ALERT_CHECK_SCRIPT_DEFAULT)
+        return conf, state, script
+
+    @staticmethod
+    def _read_json_file(path):
+        """Baca file JSON -> dict, atau None bila hilang/rusak/bukan dict."""
+        try:
+            with open(path, encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except (OSError, ValueError):
+            return None
+        return raw if isinstance(raw, dict) else None
+
+    def _read_telegram_conf(self):
+        """Baca telegram.conf -> dict internal (termasuk token utuh).
+
+        Dipakai HANYA server-side (getMe, tulis ulang). JANGAN pernah
+        mengembalikan dict ini ke klien — pakai _telegram_config_public().
+        File tidak ada / tidak bisa dibaca -> default kosong + flag."""
+        path, _, _ = self._telegram_paths()
+        out = {"token": "", "chat_id": "", "serial_stale_hours": 2,
+               "alerts": {c: True for c in TELEGRAM_ALERT_CATEGORIES},
+               "exists": False, "readable": False, "path": path}
+        parser = configparser.ConfigParser()
+        try:
+            with open(path, encoding="utf-8") as fh:
+                parser.read_file(fh)
+        except FileNotFoundError:
+            return out
+        except (OSError, configparser.Error):
+            out["exists"] = os.path.exists(path)
+            return out
+        out["exists"] = True
+        out["readable"] = True
+        out["token"] = (parser.get("telegram", "bot_token",
+                                   fallback="") or "").strip()
+        out["chat_id"] = (parser.get("telegram", "chat_id",
+                                     fallback="") or "").strip()
+        try:
+            stale = int(parser.get("telegram", "serial_stale_hours",
+                                   fallback="2") or 2)
+        except ValueError:
+            stale = 2
+        out["serial_stale_hours"] = max(1, min(stale, 168))
+        for cat in TELEGRAM_ALERT_CATEGORIES:
+            raw = (parser.get("telegram", "alert_%s" % cat,
+                              fallback="1") or "").strip().lower()
+            out["alerts"][cat] = raw not in ("0", "false", "tidak", "off",
+                                             "mati")
+        return out
+
+    def _telegram_config_public(self, raw):
+        """Versi aman config untuk dikirim ke frontend: token TIDAK
+        pernah utuh — hanya status terisi + 4 karakter terakhir."""
+        token = raw.get("token") or ""
+        return {
+            "token_set": bool(token),
+            "token_last4": token[-4:] if len(token) >= 4 else "",
+            "chat_id": raw.get("chat_id") or "",
+            "serial_stale_hours": raw.get("serial_stale_hours") or 2,
+            "alerts": dict(raw.get("alerts") or {}),
+            "exists": raw.get("exists", False),
+            "readable": raw.get("readable", False),
+        }
+
+    def _telegram_bot_info(self, token):
+        """GET getMe ke Bot API (server-side, token tidak keluar dari
+        server). Kembalikan (info_dict_atau_None, error_atau_None)."""
+        url = "https://api.telegram.org/bot%s/getMe" % token
+        req = urllib.request.Request(url)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as exc:
+            return None, "Bot API HTTP %d" % exc.code
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            return None, "tidak bisa menghubungi Bot API: %s" % str(exc)[:120]
+        if not isinstance(data, dict) or data.get("ok") is not True:
+            return None, "Bot API menolak token (ok=false)"
+        result = data.get("result") or {}
+        return {"id": result.get("id"),
+                "username": result.get("username"),
+                "first_name": result.get("first_name")}, None
+
+    def _alert_timer_status(self):
+        """Status timer alert-check via systemctl (read-only, seperti
+        collectors.service_status). Kembalikan dict."""
+        out = {"available": False, "active": False,
+               "next_run": None, "last_run": None}
+        rc, stdout, _ = _run(["/usr/bin/systemctl", "is-active",
+                              "cegatan-alert-check.timer"], timeout=5)
+        if rc != 0:
+            return out
+        out["available"] = True
+        out["active"] = stdout.strip() == "active"
+        rc, stdout, _ = _run(
+            ["/usr/bin/systemctl", "show", "cegatan-alert-check.timer",
+             "-p", "NextElapseUSecRealtime,LastTriggerUSec", "--value"],
+            timeout=5)
+        if rc == 0:
+            lines = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
+            if len(lines) >= 1 and lines[0] not in ("", "n/a"):
+                out["next_run"] = lines[0]
+            if len(lines) >= 2 and lines[1] not in ("", "n/a"):
+                out["last_run"] = lines[1]
+        return out
+
+    def _telegram_bot_daemon_status(self):
+        """Status daemon bot (cegatan-telegram-bot.service): enabled +
+        active. Daemon HANYA boleh jalan di satu mesin per token —
+        di mesin lain service dibiarkan DISABLED (file + unit tetap
+        ter-deploy supaya fitur lengkap di repo)."""
+        out = {"available": False, "enabled": False, "active": False}
+        rc, stdout, _ = _run(["/usr/bin/systemctl", "is-enabled",
+                              "cegatan-telegram-bot.service"], timeout=5)
+        if rc == -1:
+            return out
+        out["available"] = True
+        out["enabled"] = stdout.strip() == "enabled"
+        rc, stdout, _ = _run(["/usr/bin/systemctl", "is-active",
+                              "cegatan-telegram-bot.service"], timeout=5)
+        if rc == 0:
+            out["active"] = stdout.strip() == "active"
+        return out
+
+    def _read_alerts_state(self):
+        """Baca alerts-state.json (ditulis alert-check.py)."""
+        _, state_path, _ = self._telegram_paths()
+        raw = self._read_json_file(state_path)
+        if raw is None:
+            return {"problems": {}, "serial": None, "serial_since": None,
+                    "available": False}
+        problems = raw.get("problems")
+        if not isinstance(problems, dict):
+            problems = {}
+        return {"problems": problems, "serial": raw.get("serial"),
+                "serial_since": raw.get("serial_since"),
+                "available": True}
+
+    def telegram_status(self, user):
+        """Interface bot Telegram (menu Telegram, di tiap mesin).
+
+        GET /api/v1/telegram (butuh login): info bot live (getMe),
+        config (termasking), state alert (masalah aktif), status timer,
+        status daemon bot. Token TIDAK PERNAH dikembalikan utuh."""
+        self._need_login(user)
+        raw = self._read_telegram_conf()
+        bot = None
+        bot_error = None
+        if raw.get("token"):
+            bot, bot_error = self._telegram_bot_info(raw["token"])
+        elif raw.get("readable"):
+            bot_error = "bot token belum diisi di telegram.conf"
+        else:
+            bot_error = ("telegram.conf tidak bisa dibaca user dashboard "
+                         "(perlu mode 640 root:cegatan)")
+        return 200, {
+            "bot": bot,
+            "bot_error": bot_error,
+            "config": self._telegram_config_public(raw),
+            "alerts_state": self._read_alerts_state(),
+            "timer": self._alert_timer_status(),
+            "bot_daemon": self._telegram_bot_daemon_status(),
+            "alert_labels": dict(TELEGRAM_ALERT_LABELS),
+        }, None
+
+    def telegram_config_update(self, user, body, ip):
+        """Ubah config bot Telegram (operator). Token baru HANYA
+        diganti bila diisi non-kosong; string kosong = pertahankan token
+        lama. PUT /api/v1/telegram/config (butuh CSRF + login)."""
+        self._need_write(user)
+        path, _, _ = self._telegram_paths()
+        values = {}
+        token = body.get("bot_token")
+        if token is not None:
+            token = str(token).strip()
+            if token:
+                if not re.match(r"^[0-9]+:[A-Za-z0-9_-]{20,}$", token):
+                    raise ApiError(400, "format bot token tidak valid "
+                                        "(harus <id>:<token>)")
+                values["bot_token"] = token
+        if "chat_id" in body:
+            chat_id = str(body.get("chat_id") or "").strip()
+            if chat_id and not re.match(r"^-?[0-9]{5,20}$", chat_id):
+                raise ApiError(400, "chat_id harus angka (boleh negatif "
+                                    "untuk grup)")
+            values["chat_id"] = chat_id
+        if "serial_stale_hours" in body:
+            try:
+                stale = int(body.get("serial_stale_hours"))
+            except (ValueError, TypeError):
+                raise ApiError(400, "serial_stale_hours harus angka")
+            if stale < 1 or stale > 168:
+                raise ApiError(400, "serial_stale_hours harus 1..168 jam")
+            values["serial_stale_hours"] = str(stale)
+        alerts = body.get("alerts")
+        if isinstance(alerts, dict):
+            for cat in TELEGRAM_ALERT_CATEGORIES:
+                if cat in alerts:
+                    values["alert_%s" % cat] = \
+                        "1" if bool(alerts[cat]) else "0"
+        if not values:
+            raise ApiError(400, "tidak ada perubahan yang dikirim")
+        _update_config_values(path, "telegram", values)
+        # Audit TANPA nilai secret (token tidak pernah dicatat).
+        write_audit(self.conn, user["username"], ip,
+                    "telegram.config-update", None,
+                    {"chat_id": values.get("chat_id", "-"),
+                     "serial_stale_hours": values.get(
+                         "serial_stale_hours", "-"),
+                     "token_changed": "bot_token" in values,
+                     "alerts_changed": sorted(
+                         k for k in values if k.startswith("alert_"))})
+        return 200, self._telegram_config_public(
+            self._read_telegram_conf()), None
+
+    def telegram_test(self, user, body, ip):
+        """Kirim pesan uji via alert-check.py --test (operator).
+
+        POST /api/v1/telegram/test (butuh CSRF + login). Script jalan
+        sebagai user cegatan; telegram.conf harus bisa dibaca user itu
+        (mode 640 root:cegatan)."""
+        self._need_write(user)
+        _, _, script = self._telegram_paths()
+        if not os.path.isfile(script):
+            raise ApiError(503, "script alert-check.py tidak ditemukan: %s"
+                           % script)
+        rc, out, err = _run(["/usr/bin/python3", script, "--test"],
+                            timeout=30)
+        sent = rc == 0
+        write_audit(self.conn, user["username"], ip, "telegram.test", None,
+                    {"sent": sent})
+        return 200, {"sent": sent,
+                     "output": (out or "").strip()[-500:],
+                     "error": (err or "").strip()[-500:]}, None
 
     def stats_dns(self, user, query):
         self._need_login(user)
@@ -2196,6 +2901,80 @@ class API:
         write_audit(self.conn, user["username"], ip, "whitelist.delete", old, None)
         return 200, {"deleted": old, "reload": {"ok": ok, "detail": detail}}, None
 
+    # -- Blokir kustom cepat (Fitur 5) ----------------------------------
+    # JANGAN pakai merge-blacklist.sh di sini: rebuild CDB 10 jt record
+    # terlalu lambat untuk 1 domain. Jalur cepat: file
+    # /var/lib/dnsdist/custom-block.txt (1 domain/baris) + SuffixMatchNode
+    # customBlock di dnsdist.conf yang dicek SETELAH whitelist dan
+    # SEBELUM lookup CDB; perubahan berlaku setelah restart dnsdist
+    # (reload_dnsdist di bawah — restart, BUKAN reload SIGHUP).
+    def custom_block_list(self, user):
+        self._need_login(user)
+        domains = _read_custom_block(self.config)
+        return 200, {"items": domains, "total": len(domains),
+                     "file": self.config.get("paths", "custom_block",
+                                            CUSTOM_BLOCK_DEFAULT)}, None
+
+    def custom_block_add(self, user, body, ip):
+        """Tambah domain ke blokir kustom cepat + restart dnsdist."""
+        self._need_write(user)
+        raw = self._parse_domains_body(body)
+        if not raw:
+            raise ApiError(
+                400, "isi domains (list) atau text (satu domain per baris)")
+        if len(raw) > 1000:
+            raise ApiError(400, "maks 1.000 domain per request")
+        existing = set(_read_custom_block(self.config))
+        added, skipped, invalid = [], [], []
+        for item in raw:
+            cand = (item or "").strip().lower().rstrip(".")
+            if not cand:
+                continue
+            try:
+                dom = validate_domain(cand)
+            except ApiError:
+                invalid.append(cand)
+                continue
+            if dom in existing:
+                skipped.append(dom)
+            else:
+                existing.add(dom)
+                added.append(dom)
+        if added:
+            _write_custom_block(self.config, sorted(existing))
+            ok, detail = reload_dnsdist(self.config)
+            reload = {"ok": ok, "detail": detail}
+        else:
+            reload = {"ok": True,
+                      "detail": "tidak ada domain baru — dnsdist tidak "
+                                "perlu di-restart"}
+        write_audit(self.conn, user["username"], ip,
+                    "custom-block.add", None,
+                    {"added": added, "skipped_duplicate": skipped,
+                     "invalid": invalid, "reload": reload})
+        return 200, {"added": len(added), "added_domains": added,
+                     "skipped_duplicate": len(skipped),
+                     "skipped_domains": skipped,
+                     "invalid": invalid, "reload": reload}, None
+
+    def custom_block_delete(self, user, domain, ip):
+        """Hapus satu domain dari blokir kustom cepat + restart dnsdist."""
+        self._need_write(user)
+        try:
+            dom = validate_domain(domain)
+        except ApiError:
+            raise ApiError(400, "domain tidak valid: %r" % domain)
+        existing = set(_read_custom_block(self.config))
+        if dom not in existing:
+            raise ApiError(404, "domain tidak ada di blokir kustom: %s" % dom)
+        existing.discard(dom)
+        _write_custom_block(self.config, sorted(existing))
+        ok, detail = reload_dnsdist(self.config)
+        write_audit(self.conn, user["username"], ip,
+                    "custom-block.delete", {"domain": dom}, None)
+        return 200, {"deleted": dom,
+                     "reload": {"ok": ok, "detail": detail}}, None
+
     # -- RTBH ------------------------------------------------------------
     def _rtbh_layer_files(self):
         """Tiga lapis sumber RTBH: hitung baris route per file (read-only)."""
@@ -2558,13 +3337,42 @@ class API:
         custom_list = self.config.get(
             "paths", "custom_domains",
             os.path.join(_lists_dir(self.config), "custom-domains.txt"))
+        # Keputusan EFEKTIF mengikuti urutan aturan dnsdist.conf:
+        # whitelist (lolos dulu) -> blokir kustom cepat -> lookup CDB.
         # Lookup suffix-aware di SATU CDB efektif (lihat _cdb_lookup);
         # asal custom dicek di custom-domains.txt, bukan CDB kedua.
+        whitelisted = _suffix_in_set(
+            domain, _whitelist_domains(self.config))
+        custom_blocked = _suffix_in_set(
+            domain, set(_read_custom_block(self.config)))
         found_main, err_main = _cdb_lookup(main, domain)
         found_custom = _grep_suffix(custom_list, domain)
         if found_custom is None:
             found_custom = False
-        blocked = bool(found_main)
+        if whitelisted:
+            reason = "whitelist"
+            source = "Whitelist (lolos)"
+            blocked = False
+        elif custom_blocked:
+            reason = "blokir kustom"
+            source = "Blokir kustom (cepat)"
+            blocked = True
+        elif found_main:
+            reason = "cdb"
+            source = "CDB utama (Kominfo)"
+            if found_custom:
+                source += " + Blacklist custom"
+            blocked = True
+        elif found_custom:
+            # Ada di custom-domains.txt tapi belum ter-merge ke CDB:
+            # belum efektif sampai merge/rebuild jalan.
+            reason = "cdb"
+            source = "Blacklist custom (belum ter-merge ke CDB)"
+            blocked = False
+        else:
+            reason = "lolos"
+            source = ""
+            blocked = False
         # Apakah jawaban dig memang mengarah ke sinkhole AKTIF saat ini
         # (bukan konstanta lama): mode cname -> CNAME target; mode ip ->
         # A record IP target.
@@ -2576,13 +3384,6 @@ class API:
         else:
             sinkhole_hit = any(eff_target in a and "CNAME" in a
                                for a in answers)
-        # Asal pemblokiran (ditampilkan frontend sebagai "sumber").
-        if found_main:
-            source = "CDB utama (Kominfo)"
-        elif found_custom:
-            source = "Blacklist custom"
-        else:
-            source = ""
         return 200, {
             "domain": domain,
             "type": qtype,
@@ -2594,8 +3395,13 @@ class API:
             "rcode": rcode,
             "latency_ms": latency_ms,
             "source": source,
+            # Alasan keputusan efektif (urutan aturan dnsdist):
+            # "whitelist" | "blokir kustom" | "cdb" | "lolos".
+            "reason": reason,
+            "whitelisted": whitelisted,
+            "blocked_custom_fast": custom_blocked,
             # Field lama dipertahankan (kompatibilitas + detail).
-            "blocked_in_cdb": blocked,
+            "blocked_in_cdb": bool(found_main),
             "blocked_main": found_main,
             "blocked_custom": found_custom,
             "sinkhole_answer": sinkhole_hit,
@@ -2932,6 +3738,18 @@ def dispatch(api, method, segments, query, body, user, token, ip,
             return api.qps_history_range(user, query)
         if segments == ["top-blocked"] and method == "GET":
             return api.top_blocked(user, query)
+        if segments == ["top-clients"] and method == "GET":
+            return api.top_clients(user, query)
+        if segments == ["query-log"] and method == "GET":
+            return api.query_log(user, query)
+        if segments == ["peers"] and method == "GET":
+            return api.peers(user)
+        if segments == ["telegram"] and method == "GET":
+            return api.telegram_status(user)
+        if segments == ["telegram", "config"] and method == "PUT":
+            return api.telegram_config_update(user, body, ip)
+        if segments == ["telegram", "test"] and method == "POST":
+            return api.telegram_test(user, body, ip)
         if segments == ["stats", "dns"] and method == "GET":
             return api.stats_dns(user, query)
         if segments == ["metrics-status"] and method == "GET":
@@ -3004,6 +3822,16 @@ def dispatch(api, method, segments, query, body, user, token, ip,
             return api.whitelist_update(user, int(segments[1]), body, ip)
         if len(segments) == 2 and segments[0] == "whitelist" and method == "DELETE":
             return api.whitelist_delete(user, int(segments[1]), ip)
+
+        # Blokir kustom cepat (Fitur 5): file custom-block.txt, bukan merge CDB.
+        if segments == ["custom-block"] and method == "GET":
+            return api.custom_block_list(user)
+        if segments == ["custom-block"] and method == "POST":
+            return api.custom_block_add(user, body, ip)
+        if len(segments) == 2 and segments[0] == "custom-block" \
+                and method == "DELETE":
+            # Domain di path (karakter domain aman di URL: huruf/angka/-/.).
+            return api.custom_block_delete(user, segments[1], ip)
 
         if segments == ["rtbh"] and method == "GET":
             return api.rtbh_list(user)
