@@ -1,0 +1,18 @@
+# cegatan-direct-fallback-watchdog.service -- watchdog fallback sync langsung dari slave Kominfo (oneshot)
+# Dijalankan tiap jam menit :30 oleh cegatan-direct-fallback-watchdog.timer.
+# Timer ini HANYA memicu watchdog, BUKAN direct sync. Direct sync TIDAK
+# BOLEH punya timer sendiri — hanya watchdog yang memicunya, bila mesin
+# utama tertinggal >3 jam (behind_hours di [direct-fallback]).
+# Jalan sebagai root (baca sync-status.json + dig SOA + jalankan direct sync).
+# TimeoutStartSec 3600: bila watchdog memicu direct sync, satu run bisa
+# memakan waktu AXFR penuh (~30 menit) + parse + merge.
+[Unit]
+Description=Cegatan watchdog fallback sync langsung dari slave Kominfo
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=3600
+User=root
+ExecStart=/opt/cegatan/scripts/check-direct-fallback.sh

@@ -322,3 +322,19 @@ updated_by =
 # hanya naik beberapa kali sehari, jadi ambang default 2 jam bisa
 # berisik — naikkan serial_stale_hours bila alert serial terlalu sering.
 # JANGAN masukkan token/chat_id ke repo/GitHub.
+
+# -------------------------------------------------------------- direct-fallback
+# Fallback sync langsung dari slave BIND Kominfo — HANYA untuk mesin PEER.
+# Jalur normal peer tetap tarik CDB jadi dari mesin utama
+# via sync-from-main.sh (tiap jam). Fallback AKTIF hanya bila serial
+# slave sudah > serial lokal selama behind_hours (watchdog
+# check-direct-fallback.sh, timer :30 tiap jam) — supaya tidak semua
+# member AXFR rutin ke server feed. Script:
+# /opt/cegatan/scripts/sync-direct-slave.sh (tanpa timer sendiri) +
+# /opt/cegatan/scripts/check-direct-fallback.sh
+# (systemd/cegatan-direct-fallback-watchdog.{service,timer}).
+# slave_host = IP privat slave BIND Kominfo (zone trustpositifkominfo).
+[direct-fallback]
+slave_host = 10.1.1.34
+slave_zone = trustpositifkominfo
+behind_hours = 3

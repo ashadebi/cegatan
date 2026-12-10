@@ -1,0 +1,13 @@
+# cegatan-direct-fallback-watchdog.timer -- cek ketertinggalan tiap jam menit :30
+# HANYA memicu watchdog (check-direct-fallback.sh). Direct sync tidak punya
+# timer sendiri — watchdog yang memutuskan, berdasarkan behind_since.
+[Unit]
+Description=Cegatan watchdog fallback sync langsung (tiap jam menit :30)
+
+[Timer]
+OnCalendar=*-*-* *:30:00
+Persistent=true
+Unit=cegatan-direct-fallback-watchdog.service
+
+[Install]
+WantedBy=timers.target
