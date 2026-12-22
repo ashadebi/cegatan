@@ -54,6 +54,9 @@
 #   [paths] manifest      /var/lib/cegatan/lists/merge-manifest.json
 #   [paths] custom_sources /etc/cegatan/custom-sources.json
 #   [merge] drop_threshold_pct 20
+#   [guard] critical_domains google.com,detik.com (domain yang tidak
+#           boleh masuk CDB tanpa whitelist; pelanggaran -> DITAHAN
+#           exit 2 + state penolakan untuk alert, --force melewati)
 #
 # Opsi: --dry-run (hitung + tampilkan tanpa mengubah apa pun),
 #        --force (lewati pagar jumlah, tetap dicatat di laporan).
@@ -226,6 +229,53 @@ fi
 FLOOR_REASON=""
 if ! guard_floor "$N_TOTAL" 1000000; then
     FLOOR_REASON="total gabungan $N_TOTAL < lantai absolut 1000000 — daftar Kominfo kemungkinan hilang/rusak, CDB baru TIDAK diterapkan"
+fi
+
+# --- 3b. Guard domain kritis ---
+# Domain kritis (config [guard] critical_domains, default
+# google.com,detik.com) tidak boleh masuk CDB efektif tanpa whitelist.
+# Kejadian 22 Des 2026: google.com masuk zona Kominfo serial 26122200
+# dan terblokir di mesin utama ~2,4 jam karena merge tidak punya guard
+# ini (peer selamat karena sync-from-main menolak CDB-nya). Domain
+# kritis yang ter-cover whitelist diteruskan; yang tidak, merge
+# DITAHAN (exit 2) + state penolakan untuk alert Telegram.
+# --force melewati guard (dicatat); dry-run hanya memperingatkan.
+if [ "$FORCE" = true ]; then
+    log "mode --force: guard domain kritis dilewati (dicatat di laporan)"
+    guard_refusal_clear "$NAME"
+else
+    set +e
+    guard_critical_check list "$TMPDIR_WORK/merged.sorted"
+    guard_rc=$?
+    set -e
+    if [ "$guard_rc" -ne 0 ]; then
+        HELD_REASON="guard domain kritis: $GUARD_VIOLATIONS ada di daftar gabungan tapi tidak ter-cover whitelist — CDB baru TIDAK diterapkan. Whitelist domain itu di dashboard, atau jalankan merge --force bila memang disengaja"
+        if [ "$DRY_RUN" = true ]; then
+            log "DRY-RUN PERINGATAN: $HELD_REASON"
+        else
+            STATUS="ditahan"
+            log "DITAHAN: $HELD_REASON"
+            guard_refusal_write "$NAME" "$GUARD_VIOLATIONS" "$HELD_REASON"
+            write_report "$NAME" "$(cat <<EOF
+$(json_kv_str "waktu_mulai_wib" "$START_WIB")
+$(json_kv_str "waktu_selesai_wib" "$(now_wib)")
+$(json_kv_str "status" "$STATUS")
+$(json_kv_str "alasan" "$HELD_REASON")
+$(json_kv_num "kominfo" "$N_KOMINFO")
+$(json_kv_num "custom" "$N_CUSTOM")
+$(json_kv_num "total_unik" "$N_TOTAL")
+$(json_kv_num "overlap_kominfo_custom" "$N_OVERLAP")
+$(json_kv_num "jumlah_lama" "$N_LAMA")
+$(json_kv_num "penurunan_persen" "$DROP_PCT")
+$(json_kv_bool "force" "$FORCE")
+  "exit_code": 2
+EOF
+)"
+            exit "$EXIT_HELD"
+        fi
+    elif [ "$DRY_RUN" = false ]; then
+        guard_refusal_clear "$NAME"
+    fi
 fi
 
 # --- 4. Pagar jumlah vs CDB lama ---

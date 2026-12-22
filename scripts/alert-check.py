@@ -14,6 +14,10 @@ Kondisi yang diperiksa (lokal + peer via /api/v1/peer-status):
   (c) service apapun down: dashboard/dnsdist/unbound/bird/dnstap-collector.
   (d) peer offline (peer-status tak terjangkau) / sync peer gagal /
       serial peer tertinggal dari utama + last_sync peer basi >2 jam.
+  (e) guard domain kritis menahan sync/merge (state
+      /var/lib/cegatan/guard-refusal.json, ditulis script sync/merge
+      saat domain kritis seperti google.com masuk daftar tanpa
+      whitelist; state basi >48 jam diabaikan).
 
 State: /var/lib/cegatan/alerts-state.json — masalah AKTIF + pelacakan
 serial. Alert HANYA dikirim saat transisi (masalah muncul / masalah
@@ -63,6 +67,8 @@ DEFAULT_STATE = "/var/lib/cegatan/alerts-state.json"
 DEFAULT_SYNC_STATUS = "/var/lib/cegatan/sync-status.json"
 DEFAULT_AGGREGATES = "/var/lib/cegatan/dnstap/aggregates.json"
 DEFAULT_PEERS_CONF = "/etc/cegatan/peers.conf"
+DEFAULT_GUARD_REFUSAL = "/var/lib/cegatan/guard-refusal.json"
+GUARD_REFUSAL_MAX_AGE_HOURS = 48
 DEFAULT_SERVICES = ("cegatan-dashboard", "dnsdist", "unbound", "bird",
                     "cegatan-dnstap-collector")
 DNSTAP_STALE_SECONDS = 120
@@ -127,7 +133,7 @@ def _parse_bool(value, default=True):
 
 def _problem_category(key):
     """Kategori alert untuk sebuah kunci masalah (untuk on/off per jenis)."""
-    if key in ("sync_failed", "sync_not_running"):
+    if key in ("sync_failed", "sync_not_running", "guard_refusal"):
         return "sync"
     if key == "serial_stale":
         return "serial"
@@ -333,6 +339,30 @@ def check_peers(peers_conf_path, local_serial):
     return problems
 
 
+def check_guard_refusal(guard_refusal_path):
+    """Kembalikan masalah guard domain kritis (kosong bila tidak ada /
+    state basi). State ditulis script sync/merge saat menahan CDB
+    berisi domain kritis tanpa whitelist; dihapus script yang sama
+    saat sync/merge berikutnya bersih. State >48 jam diabaikan supaya
+    sisa state lama tidak memicu alert selamanya."""
+    raw = _read_json(guard_refusal_path)
+    if raw is None:
+        return {}
+    at = _parse_iso(raw.get("at"))
+    age = _age_seconds(at)
+    if age is None or age > GUARD_REFUSAL_MAX_AGE_HOURS * 3600:
+        return {}
+    domains = str(raw.get("domains") or "-")
+    script = str(raw.get("script") or "-")
+    since = at.astimezone(WIB).strftime("%Y-%m-%d %H:%M WIB")
+    return {"guard_refusal": (
+        "Guard domain kritis menahan sync",
+        "domain kritis %s ada di daftar tapi tidak ter-cover whitelist "
+        "(ditahan %s sejak %s) — CDB baru tidak dipasang. Whitelist "
+        "domain itu di dashboard bila memang tidak boleh terblokir"
+        % (domains, script, since))}
+
+
 def load_state(path):
     raw = _read_json(path)
     if raw is None:
@@ -364,6 +394,7 @@ def main(argv=None):
     parser.add_argument("--sync-status", default=DEFAULT_SYNC_STATUS)
     parser.add_argument("--aggregates", default=DEFAULT_AGGREGATES)
     parser.add_argument("--peers-conf", default=DEFAULT_PEERS_CONF)
+    parser.add_argument("--guard-refusal", default=DEFAULT_GUARD_REFUSAL)
     parser.add_argument("--services", default=",".join(DEFAULT_SERVICES),
                         help="daftar service dipisah koma")
     parser.add_argument("--test", action="store_true",
@@ -402,6 +433,7 @@ def main(argv=None):
     problems.update(check_services(services))
     local_serial = state.get("serial")
     problems.update(check_peers(args.peers_conf, local_serial))
+    problems.update(check_guard_refusal(args.guard_refusal))
 
     # On/off per jenis alert: kategori yang dimatikan dikeluarkan dari
     # masalah baru MAUPUN dari masalah lama, supaya mematikan jenis alert

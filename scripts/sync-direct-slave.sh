@@ -644,5 +644,9 @@ $(json_kv_num "delta_delete" "$N_DELETE")
   "exit_code": 0
 EOF
 )"
+# CDB kembali current lewat jalur direct: state penolakan guard (dari
+# script mana pun, mis. sync-from-main yang menolak CDB berisi domain
+# kritis) tidak relevan lagi.
+guard_refusal_clear
 log "== $NAME selesai: sukses ($N_TERIMA domain, serial $SERIAL_CURRENT, merge lokal + restart dnsdist) =="
 exit "$EXIT_OK"

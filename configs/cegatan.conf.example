@@ -338,3 +338,24 @@ updated_by =
 slave_host = 10.1.1.34
 slave_zone = trustpositifkominfo
 behind_hours = 3
+
+# ------------------------------------------------------------------ sync
+# sync-from-main.sh (mesin peer): tarik CDB jadi dari mesin utama.
+# main_host WAJIB diisi di mesin peer; di mesin utama bagian ini tidak
+# dipakai.
+[sync]
+main_host = <IP-MESIN-UTAMA>
+main_port = 22
+main_user = root
+main_key = /root/.ssh/cegatan-main-sync
+
+# ----------------------------------------------------------------- guard
+# Guard domain kritis: domain yang TIDAK BOLEH masuk CDB efektif tanpa
+# whitelist (mis. google.com masuk zona Kominfo 22 Des 2026). Bila
+# daftar Kominfo/custom memuat domain ini dan domain itu tidak
+# ter-cover whitelist, merge/sync DITAHAN (exit 2), CDB lama tetap
+# dipakai, dan alert Telegram dikirim. Domain yang sudah di-whitelist
+# diteruskan. Tambah domain lain dipisah koma bila perlu.
+[guard]
+critical_domains = google.com,detik.com
+refusal_file = /var/lib/cegatan/guard-refusal.json

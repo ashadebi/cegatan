@@ -413,3 +413,117 @@ json_kv_num() {
 json_kv_bool() {
     printf '  "%s": %s,' "$1" "$2"
 }
+
+# --- Guard domain kritis ---
+# Domain kritis = domain yang TIDAK BOLEH masuk CDB efektif tanpa
+# whitelist. Kejadian 22 Des 2026: google.com masuk zona Kominfo serial
+# 26122200; mesin utama memasangnya dan semua layanan Google terblokir
+# ~2,4 jam, sedangkan peer selamat karena sync-from-main menolak CDB
+# itu. Guard ini menyamakan perlindungan di semua jalur (merge di
+# utama, sync-from-main di peer, sync-direct-slave lewat merge):
+# domain kritis yang ADA di daftar/CDB tapi ter-cover whitelist
+# diteruskan (dicatat di log); yang tidak ter-cover = pelanggaran dan
+# pemanggil WAJIB menahan pemasangan (exit 2) + menulis state penolakan
+# agar alert-check.py memicu alert Telegram.
+# Daftar dari config [guard] critical_domains (pisah koma).
+
+# critical_domains — cetak domain kritis, satu per baris
+critical_domains() {
+    cfg_get_list guard critical_domains "google.com,detik.com"
+}
+
+# whitelist_covers <domain> — keluar 0 bila whitelist efektif
+# menutupi domain. Sumber: whitelist.lua yang ditulis dashboard
+# (entri kedaluwarsa sudah disaring dashboard, jadi file ini persis
+# yang efektif di dnsdist). Cocok bila ada entri persis atau induknya
+# (suffix match, sama seperti SuffixMatchNode dnsdist).
+whitelist_covers() {
+    local domain="$1" wl_file d
+    wl_file="$(cfg_get paths whitelist /etc/dnsdist/whitelist.lua)"
+    [ -f "$wl_file" ] || return 1
+    d="$domain"
+    while [ -n "$d" ]; do
+        if grep -qF "whitelist:add(\"$d\")" "$wl_file" 2>/dev/null; then
+            return 0
+        fi
+        case "$d" in
+            *.*) d="${d#*.}" ;;
+            *) d="" ;;
+        esac
+    done
+    return 1
+}
+
+# guard_critical_check <cdb|list> <file>
+# Mode cdb: cek tiap domain kritis dengan cdb -q terhadap file CDB.
+# Mode list: cek grep -qxF terhadap daftar domain satu per baris.
+# Pelanggaran dikumpulkan di GUARD_VIOLATIONS (pisah spasi) dan fungsi
+# keluar 1; bersih keluar 0. JANGAN tangkap stdout fungsi ini (log
+# menulis ke stdout) — pakai GUARD_VIOLATIONS + kode keluar.
+GUARD_VIOLATIONS=""
+guard_critical_check() {
+    local mode="$1" file="$2" domain present
+    GUARD_VIOLATIONS=""
+    while IFS= read -r domain; do
+        [ -n "$domain" ] || continue
+        present=false
+        if [ "$mode" = "cdb" ]; then
+            if cdb -q "$file" "$domain" >/dev/null 2>&1; then
+                present=true
+            fi
+        else
+            if grep -qxF "$domain" "$file" 2>/dev/null; then
+                present=true
+            fi
+        fi
+        if [ "$present" = true ]; then
+            if whitelist_covers "$domain"; then
+                log "guard: domain kritis $domain ADA di daftar tapi ter-cover whitelist — diteruskan"
+            else
+                GUARD_VIOLATIONS="${GUARD_VIOLATIONS:+$GUARD_VIOLATIONS }$domain"
+            fi
+        fi
+    done <<EOF
+$(critical_domains)
+EOF
+    [ -z "$GUARD_VIOLATIONS" ]
+}
+
+# guard_refusal_file — path state penolakan guard (dibaca alert-check.py)
+guard_refusal_file() {
+    cfg_get guard refusal_file /var/lib/cegatan/guard-refusal.json
+}
+
+# guard_refusal_write <script> <domain...> [detail]
+# Catat penolakan guard supaya alert-check.py memicu alert Telegram —
+# penolakan tidak boleh diam (22 Des 2026 peer menolak sync berjam-jam
+# tanpa alert khusus). Best-effort: gagal menulis tidak menggagalkan
+# pemanggil.
+guard_refusal_write() {
+    local script="$1" domains="$2" detail="${3:-}"
+    local f tmp
+    f="$(guard_refusal_file)"
+    mkdir -p "$(dirname "$f")" 2>/dev/null || true
+    tmp="$f.tmp.$$"
+    printf '{"script":"%s","domains":"%s","detail":"%s","at":"%s"}\n' \
+        "$(json_escape "$script")" "$(json_escape "$domains")" \
+        "$(json_escape "$detail")" "$(TZ="$CEGATAN_TZ" date -Iseconds)" \
+        > "$tmp" 2>/dev/null || return 0
+    chmod 644 "$tmp" 2>/dev/null || true
+    mv -f "$tmp" "$f" 2>/dev/null || true
+}
+
+# guard_refusal_clear [script]
+# Hapus state penolakan. Dengan argumen: hanya bila state itu ditulis
+# script tersebut (merge sukses tidak menghapus penolakan sync peer).
+# Tanpa argumen: hapus apa pun (jalur yang membuat CDB kembali current,
+# mis. sync-direct-slave sukses).
+guard_refusal_clear() {
+    local f
+    f="$(guard_refusal_file)"
+    [ -f "$f" ] || return 0
+    if [ -n "${1:-}" ]; then
+        grep -qF "\"script\":\"$1\"" "$f" 2>/dev/null || return 0
+    fi
+    rm -f "$f" 2>/dev/null || true
+}
