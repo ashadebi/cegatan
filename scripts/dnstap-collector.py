@@ -479,6 +479,83 @@ class CdbBlocklist:
         return blocked
 
 
+# ------------------------------------------------------- daftar suffix file
+class SuffixListFile:
+    """Daftar domain dari file, suffix match seperti dnsdist.
+
+    Dua format:
+      * "lua": whitelist.lua dashboard — baris whitelist:add("domain").
+      * "txt": satu domain per baris, komentar diawali # (custom-block.txt).
+    File dibaca ulang bila mtime berubah (dashboard menulis ulang saat
+    operator mengubah daftar). File tidak ada = daftar kosong.
+    Dipakai untuk (a) pengecualian whitelist: domain di CDB yang
+    ter-cover whitelist TIDAK dihitung terblokir (dnsdist meloloskannya
+    sebelum CDB — tanpa ini statistik blocked menghitung google.com
+    sebagai terblokir, kejadian 22-28 Des 2026), dan (b) blokir kustom
+    cepat yang tidak masuk CDB.
+    """
+
+    def __init__(self, path, kind):
+        self.path = path
+        self.kind = kind
+        self.domains = set()
+        self._mtime = None
+        self._refresh(force=True)
+
+    def _refresh(self, force=False):
+        try:
+            mtime = os.stat(self.path).st_mtime
+        except OSError:
+            if force or self.domains:
+                self.domains = set()
+            self._mtime = None
+            return
+        if not force and mtime == self._mtime:
+            return
+        self._mtime = mtime
+        domains = set()
+        try:
+            with open(self.path, "r", encoding="utf-8",
+                      errors="ignore") as fh:
+                for line in fh:
+                    dom = self._parse_line(line)
+                    if dom:
+                        domains.add(dom)
+        except OSError:
+            return
+        self.domains = domains
+
+    def _parse_line(self, line):
+        line = line.strip()
+        if self.kind == "lua":
+            marker = 'whitelist:add("'
+            start = line.find(marker)
+            if start < 0:
+                return None
+            rest = line[start + len(marker):]
+            end = rest.find('"')
+            if end <= 0:
+                return None
+            return rest[:end].lower().rstrip(".") or None
+        if not line or line.startswith("#"):
+            return None
+        return line.split()[0].lower().rstrip(".") or None
+
+    def covers(self, qname):
+        """True bila qname atau induknya ada di daftar (suffix match)."""
+        if not qname or not self.domains:
+            return False
+        self._refresh()
+        parts = qname.split(".")
+        for i in range(len(parts)):
+            suffix = ".".join(parts[i:])
+            if "." not in suffix:
+                break
+            if suffix in self.domains:
+                return True
+        return False
+
+
 # ---------------------------------------------------------------- agregasi
 def top_n(counter, n, key="domain"):
     """Top-N dari Counter: urut count desc, lalu nama asc (deterministik)."""
@@ -506,10 +583,20 @@ class Aggregator:
     """
 
     def __init__(self, window_minutes, max_recent, blocklist, daily=None,
-                 clients=None, query_log=None):
+                 clients=None, query_log=None, whitelist=None,
+                 custom_block=None, query_log_sample=1):
         self.window_minutes = window_minutes
         self.max_recent = max_recent
         self.blocklist = blocklist
+        # Pengecualian whitelist + blokir kustom cepat (SuffixListFile
+        # atau None). Blokir efektif = (CDB atau custom) dan BUKAN
+        # ter-cover whitelist — sama seperti urutan aturan dnsdist.
+        self.whitelist = whitelist
+        self.custom_block = custom_block
+        # Sampling log query: catat 1 dari N query ke query-log.jsonl
+        # (agregat tetap menghitung semua). 1 = semua dicatat.
+        self.query_log_sample = max(1, int(query_log_sample))
+        self._query_log_counter = 0
         self.daily = daily  # DailyBlockedCounter (None = hitungan harian mati)
         self.clients = clients  # DailyClientsCounter (None = mati)
         self.query_log = query_log  # QueryLog (None = mati)
@@ -548,9 +635,10 @@ class Aggregator:
     def add(self, client, qname, answers=None, qtype=0):
         """Catat satu query selesai (dari CLIENT_QUERY).
 
-        Blokir ditentukan via lookup CDB (blocklist), bukan dari jawaban —
-        karena CLIENT_QUERY tidak membawa jawaban dan query terblokir
-        tidak pernah menghasilkan CLIENT_RESPONSE. Parameter answers
+        Blokir ditentukan via lookup CDB/custom-block dikurangi
+        pengecualian whitelist (urutan aturan dnsdist), bukan dari
+        jawaban — karena CLIENT_QUERY tidak membawa jawaban dan query
+        terblokir tidak pernah menghasilkan CLIENT_RESPONSE. Parameter answers
         dipertahankan (opsional) untuk kompatibilitas, tapi tidak dipakai
         untuk menentukan blokir. qtype (numerik DNS) dicatat untuk
         perincian A/AAAA/MX/TXT di halaman Statistik (dnsdist web API
@@ -567,7 +655,13 @@ class Aggregator:
         qb = self._qps_bucket(second)
         qb[0] += 1
         blocked = False
-        if self.blocklist is not None and self.blocklist.is_blocked(qname):
+        listed = (
+            (self.blocklist is not None
+             and self.blocklist.is_blocked(qname))
+            or (self.custom_block is not None
+                and self.custom_block.covers(qname)))
+        if listed and not (self.whitelist is not None
+                           and self.whitelist.covers(qname)):
             blocked = True
             self._count(bucket["blocked"], qname)
             qb[1] += 1
@@ -583,9 +677,11 @@ class Aggregator:
         if self.clients is not None:
             self.clients.add(client, blocked)
         if self.query_log is not None:
-            self.query_log.add(now_iso(), client, qname,
-                               qtype_name(qtype) if qtype else "other",
-                               blocked)
+            self._query_log_counter += 1
+            if self._query_log_counter % self.query_log_sample == 0:
+                self.query_log.add(now_iso(), client, qname,
+                                   qtype_name(qtype) if qtype else "other",
+                                   blocked)
         return blocked
 
     def prune(self):
@@ -1294,6 +1390,15 @@ def main(argv=None):
                         help="file target halaman labuh (cname <domain>|ip <ipv4>)")
     parser.add_argument("--cdb", default="/var/lib/dnsdist/trustpositif.cdb",
                         help="file CDB blocklist untuk deteksi blokir")
+    parser.add_argument("--whitelist", default="/etc/dnsdist/whitelist.lua",
+                        help="whitelist.lua dashboard; domain ter-cover "
+                             "tidak dihitung terblokir")
+    parser.add_argument("--custom-block",
+                        default="/var/lib/dnsdist/custom-block.txt",
+                        help="blokir kustom cepat (1 domain/baris)")
+    parser.add_argument("--query-log-sample", type=int, default=1,
+                        help="catat 1 dari N query ke query log "
+                             "(agregat tetap semua); naikkan saat QPS tinggi")
     parser.add_argument("--window-minutes", type=int, default=60,
                         help="jendela agregasi top list (menit)")
     parser.add_argument("--interval", type=int, default=30,
@@ -1327,7 +1432,10 @@ def main(argv=None):
     query_log = QueryLog(os.path.join(os.path.dirname(args.out) or ".",
                                       QUERY_LOG_FILE))
     agg = Aggregator(args.window_minutes, args.max_recent, blocklist,
-                     daily=daily, clients=clients, query_log=query_log)
+                     daily=daily, clients=clients, query_log=query_log,
+                     whitelist=SuffixListFile(args.whitelist, "lua"),
+                     custom_block=SuffixListFile(args.custom_block, "txt"),
+                     query_log_sample=args.query_log_sample)
 
     shutdown = {"flag": False}
 
@@ -1707,6 +1815,34 @@ def run_self_test():
     top_domains = sorted(e["domain"] for e in snap["top_domains"])
     check("top_domains berisi pornhub.com + google.com",
           top_domains == ["google.com", "pornhub.com"])
+    # Pengecualian whitelist + blokir kustom (fix statistik 28 Des 2026):
+    # google.com ADA di CDB tapi ter-cover whitelist -> TIDAK terblokir;
+    # subdomainnya ikut lolos; domain custom-block terblokir walau tidak
+    # di CDB; pornhub tetap terblokir.
+    wl_path = os.path.join(tmpdir, "whitelist.lua")
+    with open(wl_path, "w", encoding="utf-8") as fh:
+        fh.write('whitelist = newSuffixMatchNode()\n'
+                 'whitelist:add("google.com")  -- uji\n')
+    cb_path = os.path.join(tmpdir, "custom-block.txt")
+    with open(cb_path, "w", encoding="utf-8") as fh:
+        fh.write("# komentar\ncustom-blocked.example\n")
+    agg_wl = Aggregator(
+        60, 50, _FakeBlocklist({"pornhub.com", "google.com"}),
+        whitelist=SuffixListFile(wl_path, "lua"),
+        custom_block=SuffixListFile(cb_path, "txt"))
+    check("whitelist: google.com di CDB tapi lolos (tidak blocked)",
+          agg_wl.add("192.168.1.10", "google.com") is False)
+    check("whitelist: www.google.com ikut lolos (suffix)",
+          agg_wl.add("192.168.1.10", "www.google.com") is False)
+    check("custom-block: domain kustom terblokir",
+          agg_wl.add("192.168.1.10", "sub.custom-blocked.example") is True)
+    check("pornhub.com tetap terblokir",
+          agg_wl.add("192.168.1.10", "pornhub.com") is True)
+    snap_wl = agg_wl.snapshot()
+    check("statistik: blocked hanya custom + pornhub (2 dari 4)",
+          snap_wl["total_queries"] == 4
+          and snap_wl["blocked_queries"] == 2)
+
     top_clients = snap["top_clients"]
     check("top_clients: 192.168.1.10 count 2 + 127.0.0.1 count 1",
           len(top_clients) == 2

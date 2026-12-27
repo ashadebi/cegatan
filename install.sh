@@ -468,7 +468,7 @@ msg "== Deploy scripts sync + merge =="
 for s in sync-kominfo-axfr.sh sync-domains-isp.sh rtbh-merge.sh \
          sync-custom-blacklist.sh merge-blacklist.sh reload-dnsdist \
          sync-from-main.sh sync-direct-slave.sh \
-         check-direct-fallback.sh alert-check.py; do
+         check-direct-fallback.sh alert-check.py dnstap-collector.py; do
     if [ -f "$SCRIPT_DIR/scripts/$s" ]; then
         cp "$SCRIPT_DIR/scripts/$s" "/opt/cegatan/scripts/$s"
         chmod 755 "/opt/cegatan/scripts/$s"
