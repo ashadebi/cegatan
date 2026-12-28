@@ -140,7 +140,8 @@ control = birdc
 allowlist = 127.0.0.1/32,::1/128,<JARINGAN-MANAJEMEN>
 # token: bila diisi, /metrics butuh Bearer token ini (lapis kedua di
 # samping allowlist IP) dan metrics_test dashboard mengirimkannya.
-# Kosong = hanya allowlist (perilaku lama; scraper Prometheus lama tetap jalan).
+# Kosong = dari luar loopback tetap butuh sesi login (scrape tanpa auth
+# hanya bila allow_unauthenticated = 1 di bawah, tidak disarankan).
 token =
 
 # -------------------------------------------------------------- security

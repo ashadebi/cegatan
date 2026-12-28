@@ -57,6 +57,10 @@ PEER_TOKEN_DEFAULT = "/etc/cegatan/peer-token"
 # Daftar peer (Fitur 1, hanya dipakai mesin utama): /etc/cegatan/peers.conf
 # (mode 640 root:cegatan — berisi token peer mesin lain).
 PEERS_CONF_DEFAULT = "/etc/cegatan/peers.conf"
+# Bot Telegram pusat Jivana: token baca status (X-Bot-Token) + config
+# API internal bot pusat untuk menu Approval Bot (url + token internal).
+BOT_TOKEN_DEFAULT = "/etc/cegatan/bot-token"
+BOT_CENTRAL_DEFAULT = "/etc/cegatan/bot-central.conf"
 # Cache poll peer (Fitur 1): hasil /api/v1/peers di-cache 60 detik supaya
 # tiap buka halaman "Semua Mesin" tidak memanggil peer via HTTP lagi.
 PEERS_CACHE_TTL = 60
@@ -903,6 +907,68 @@ def _whitelist_domains(config):
     return out
 
 
+_GUARD_CACHE = {"key": None, "value": None, "at": 0.0}
+
+
+def guard_status(config):
+    """Status guard domain kritis untuk Ringkasan (visibilitas frontend).
+
+    Membaca state penolakan guard (guard-refusal.json, ditulis script
+    sync/merge saat daftar baru ditahan) + cakupan domain kritis:
+    apakah domain kritis ada di CDB dan apakah ter-cover whitelist.
+    Domain kritis di CDB TANPA whitelist = layanan sah ikut terblokir
+    (kejadian google.com 22 Des 2026) — UI menampilkan banner.
+    Semua baca best-effort: file absen/rusak -> nilai aman, bukan error.
+    """
+    refusal = None
+    refusal_path = config.get("guard", "refusal_file",
+                              "/var/lib/cegatan/guard-refusal.json")
+    # Cache 30 dtk: /summary dipoll berkala, jangan spawn cdb -q terus.
+    _wl_path = config.get("paths", "whitelist", "/etc/dnsdist/whitelist.lua")
+    _cdb_path = config.get("paths", "cdb_main",
+                           "/var/lib/dnsdist/trustpositif.cdb")
+    def _mtime(path):
+        try:
+            return os.path.getmtime(path)
+        except OSError:
+            return None
+    _key = (_mtime(refusal_path), _mtime(_wl_path), _mtime(_cdb_path),
+            config.get("guard", "critical_domains", ""))
+    if (_GUARD_CACHE["key"] == _key
+            and time.time() - _GUARD_CACHE["at"] < 30):
+        return _GUARD_CACHE["value"]
+    try:
+        with open(refusal_path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict) and data.get("domains"):
+            refusal = {
+                "script": str(data.get("script") or ""),
+                "domains": [str(d) for d in data.get("domains") or []],
+                "detail": str(data.get("detail") or ""),
+                "at": str(data.get("at") or ""),
+            }
+    except (OSError, ValueError):
+        refusal = None
+    critical = []
+    raw = config.get("guard", "critical_domains", "google.com,detik.com")
+    whitelist = _whitelist_domains(config)
+    cdb_main = config.get("paths", "cdb_main",
+                          "/var/lib/dnsdist/trustpositif.cdb")
+    for dom in [d.strip().lower() for d in str(raw).split(",") if d.strip()]:
+        in_cdb, _err = _cdb_lookup(cdb_main, dom)
+        covered = any(s in whitelist for s in _domain_suffixes(dom))
+        critical.append({
+            "domain": dom,
+            "in_cdb": in_cdb,
+            "whitelist_covered": covered,
+            "exposed": bool(in_cdb) and not covered,
+        })
+    result = {"refusal": refusal, "critical": critical,
+              "alert": bool(refusal) or any(c["exposed"] for c in critical)}
+    _GUARD_CACHE.update(key=_key, value=result, at=time.time())
+    return result
+
+
 def _read_custom_block(config):
     """Baca daftar blokir kustom cepat (1 domain/baris, terurut).
 
@@ -997,6 +1063,81 @@ def check_peer_token(config, token):
     if not token or not hmac.compare_digest(token, stored):
         return False, "token peer tidak valid"
     return True, ""
+
+
+
+def check_bot_token(config, token):
+    """Validasi X-Bot-Token terhadap /etc/cegatan/bot-token."""
+    path = config.get("paths", "bot_token", BOT_TOKEN_DEFAULT)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            stored = fh.read().strip()
+    except OSError:
+        return False, "bot-token belum dikonfigurasi di mesin ini"
+    if not stored:
+        return False, "bot-token belum dikonfigurasi di mesin ini"
+    if not token or not hmac.compare_digest(token, stored):
+        return False, "token bot tidak valid"
+    return True, ""
+
+
+def bot_status_data(config, conn):
+    """Status DNS untuk bot Telegram pusat: peer-status + ACL + graph QPS."""
+    data = peer_status_data(config)
+    # Simpan titik QPS supaya graph bot terisi walau dashboard tidak dibuka.
+    try:
+        if isinstance(data.get("qps"), (int, float)):
+            collectors.store_qps_history(
+                conn, float(data["qps"]),
+                float(data.get("blocked_qps") or 0.0))
+    except Exception:
+        pass
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM acl WHERE enabled=1").fetchone()
+        data["acl_count"] = int(row["n"]) if row else None
+    except Exception:
+        data["acl_count"] = None
+    try:
+        hist = collectors.qps_range_history(conn, "today")
+        data["qps_points"] = hist.get("points", [])
+        data["qps_peak"] = hist.get("puncak")
+        data["qps_avg"] = hist.get("rata")
+    except Exception:
+        data["qps_points"] = []
+    return data
+
+
+def _bot_central(config):
+    """Baca /etc/cegatan/bot-central.conf: url + token internal bot pusat."""
+    path = config.get("paths", "bot_central", BOT_CENTRAL_DEFAULT)
+    parser = configparser.ConfigParser()
+    try:
+        with open(path, encoding="utf-8") as fh:
+            parser.read_file(fh)
+    except (OSError, configparser.Error):
+        return "", ""
+    url = (parser.get("bot", "url", fallback="") or "").strip()
+    token = (parser.get("bot", "token", fallback="") or "").strip()
+    return url, token
+
+
+def _bot_central_call(config, method, path, body=None):
+    url, token = _bot_central(config)
+    if not url or not token:
+        raise ApiError(503, "bot pusat belum dikonfigurasi "
+                            "(/etc/cegatan/bot-central.conf)")
+    req = urllib.request.Request(
+        url.rstrip("/") + path,
+        data=(json.dumps(body).encode() if body is not None else None),
+        method=method,
+        headers={"X-Internal-Token": token,
+                 "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception as exc:
+        raise ApiError(502, "bot pusat tidak terjangkau: %s" % exc)
 
 
 def _read_peers_conf(config):
@@ -1560,6 +1701,7 @@ class API:
             "block_ratio": block_ratio,
             "last_sync": last_sync,
             "dnsdist_endpoint": dns.get("endpoint"),
+            "guard": guard_status(self.config),
         }, None
 
     def live(self, user):
@@ -1911,6 +2053,27 @@ class API:
         return {"problems": problems, "serial": raw.get("serial"),
                 "serial_since": raw.get("serial_since"),
                 "available": True}
+
+    def bot_approval_list(self, user):
+        """GET /api/v1/bot-approval: daftar user bot pusat (pending dll)."""
+        self._need_login(user)
+        data = _bot_central_call(self.config, "GET", "/users")
+        return 200, data.get("data", {}), None
+
+    def bot_approval_action(self, user, body, ip, action):
+        """POST /api/v1/bot-approval/approve|reject {id}."""
+        self._need_write(user)
+        uid = body.get("id")
+        if not isinstance(uid, int) or uid == 0:
+            raise ApiError(400, "id user bot harus angka")
+        data = _bot_central_call(self.config, "POST", "/" + action,
+                                 {"id": uid})
+        try:
+            write_audit(self.conn, user["username"], ip,
+                        "bot_approval_" + action, None, {"id": uid})
+        except Exception:
+            pass
+        return 200, data.get("data", {}), None
 
     def telegram_status(self, user):
         """Interface bot Telegram (menu Telegram, di tiap mesin).
@@ -3744,6 +3907,12 @@ def dispatch(api, method, segments, query, body, user, token, ip,
             return api.query_log(user, query)
         if segments == ["peers"] and method == "GET":
             return api.peers(user)
+        if segments == ["bot-approval"] and method == "GET":
+            return api.bot_approval_list(user)
+        if segments == ["bot-approval", "approve"] and method == "POST":
+            return api.bot_approval_action(user, body, ip, "approve")
+        if segments == ["bot-approval", "reject"] and method == "POST":
+            return api.bot_approval_action(user, body, ip, "reject")
         if segments == ["telegram"] and method == "GET":
             return api.telegram_status(user)
         if segments == ["telegram", "config"] and method == "PUT":

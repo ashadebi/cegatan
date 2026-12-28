@@ -136,6 +136,24 @@ def create_admin(config, username, password):
 class Handler(BaseHTTPRequestHandler):
     config = None  # diisi main()
     protocol_version = "HTTP/1.1"
+    # Jangan bocorkan versi Python/BaseHTTP di header Server.
+    server_version = "Cegatan"
+    sys_version = ""
+
+    def send_error(self, code, message=None, explain=None):
+        # Error bawaan http.server (mis. method tak dikenal) tetap
+        # membawa security headers + body polos tanpa detail versi.
+        body = ("error %d\n" % code).encode("utf-8")
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self._send_security_headers()
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     # -- util ---------------------------------------------------------
     def log_message(self, fmt, *args):  # redam log akses bawaan
@@ -274,6 +292,18 @@ class Handler(BaseHTTPRequestHandler):
                         self._send_text(
                             401, "butuh token Bearer /metrics atau sesi login")
                         return
+                elif (self.client_address[0] not in ("127.0.0.1", "::1")
+                        and config.getint("metrics",
+                                          "allow_unauthenticated", 0) != 1):
+                    # Token kosong bukan berarti terbuka: dari luar
+                    # loopback tetap butuh sesi login, kecuali operator
+                    # eksplisit mengizinkan scrape tanpa auth.
+                    user, _tok = self._session_user(conn)
+                    if not user:
+                        self._send_text(
+                            401, "butuh sesi login (isi token [metrics] "
+                                 "untuk scrape Prometheus)")
+                        return
                 body, status = metrics_mod.render_metrics(config, conn)
             finally:
                 conn.close()
@@ -312,6 +342,30 @@ class Handler(BaseHTTPRequestHandler):
                 self._serve_file(help_page, "text/html; charset=utf-8")
             else:
                 self._send_text(404, "tidak ditemukan")
+            return
+
+        if path == "/api/v1/bot-status" and method == "GET":
+            # Bot Telegram pusat Jivana: status DNS + ACL + graph QPS.
+            # Dijaga X-Bot-Token vs /etc/cegatan/bot-token.
+            ok, why = api_mod.check_bot_token(
+                config, self.headers.get("X-Bot-Token") or "")
+            if not ok:
+                status = 503 if "belum dikonfigurasi" in why else 403
+                self._send_json(status, {"ok": False, "error": why})
+                return
+            conn = connect(config.db_path())
+            try:
+                data = api_mod.bot_status_data(config, conn)
+            except Exception:  # noqa: BLE001
+                ref = secrets.token_hex(4)
+                sys.stderr.write("ERROR ref=%s\n%s"
+                                 % (ref, traceback.format_exc()))
+                self._send_json(500, {"ok": False,
+                                      "error": "kesalahan internal (ref: %s)" % ref})
+                return
+            finally:
+                conn.close()
+            self._send_json(200, {"ok": True, "data": data})
             return
 
         if path == "/api/v1/peer-status" and method == "GET":
@@ -478,6 +532,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         self._handle("DELETE")
+
+    def do_HEAD(self):
+        self.send_error(405)
+
+    def do_OPTIONS(self):
+        self.send_error(405)
 
 
 def main(argv=None):

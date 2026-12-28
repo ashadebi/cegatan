@@ -41,7 +41,8 @@
     { id: 'logs', label: 'Log & Audit', section: 'Sistem' },
     { id: 'system', label: 'Sistem', section: 'Sistem' },
     { id: 'settings', label: 'Pengaturan', section: 'Sistem' },
-    { id: 'telegram', label: 'Telegram', section: 'Sistem' }
+    { id: 'telegram', label: 'Telegram', section: 'Sistem' },
+    { id: 'bot-approval', label: 'Approval Bot', section: 'Sistem' }
   ];
 
   /* ---------------- Util tampilan ---------------- */
@@ -179,7 +180,33 @@
       function svcRow(name, v) {
         return '<tr><td>' + name + '</td><td>' + svcBadge(v) + '</td></tr>';
       }
-      viewEl.innerHTML =
+      var guard = A.asObject(o.guard || {});
+      var guardHtml = '';
+      if (guard.alert) {
+        var msgs = [];
+        var refusal = A.asObject(guard.refusal || {});
+        if (refusal.domains && refusal.domains.length) {
+          msgs.push('Sync ditahan guard (' + A.esc(refusal.script || '-') +
+            '): domain kritis ' + A.esc(refusal.domains.join(', ')) +
+            ' ada di daftar baru tanpa whitelist — daftar lama tetap dipakai. ' +
+            A.esc(refusal.at || ''));
+        }
+        (Array.isArray(guard.critical) ? guard.critical : []).forEach(function (c) {
+          if (c.exposed) msgs.push('Domain kritis ' + A.esc(c.domain) +
+            ' ADA di CDB dan TIDAK ter-cover whitelist — layanan ini ikut terblokir. Tambahkan ke Whitelist.');
+        });
+        guardHtml = '<div class="card" style="border:2px solid #c0392b;margin-bottom:16px">' +
+          '<h2 style="color:#c0392b">Peringatan Guard Domain Kritis</h2>' +
+          msgs.map(function (m) { return '<p>' + m + '</p>'; }).join('') + '</div>';
+      } else if (Array.isArray(guard.critical) && guard.critical.length) {
+        guardHtml = '<div class="card" style="margin-bottom:16px"><h2>Guard Domain Kritis</h2>' +
+          '<p class="muted">' + guard.critical.map(function (c) {
+            return A.esc(c.domain) + ': ' + (c.in_cdb
+              ? (c.whitelist_covered ? 'di CDB, ter-cover whitelist (aman)' : 'di CDB, TANPA whitelist')
+              : 'tidak di CDB');
+          }).join(' · ') + '</p></div>';
+      }
+      viewEl.innerHTML = guardHtml +
         '<div class="grid grid-4">' +
         statCard('QPS saat ini', A.fmtQps(qps), 'query per detik') +
         statCard('Rasio blokir', A.fmtPct(blocked), 'dari total query') +
@@ -1793,6 +1820,53 @@
     }).catch(function (err) { showError(err, viewEl); });
   }
 
+
+  /* ---------------- Approval Bot Telegram pusat ---------------- */
+  function renderBotApproval() {
+    titleEl.textContent = 'Approval Bot';
+    viewEl.innerHTML = '<div class="card"><p class="muted">Memuat daftar user bot…</p></div>';
+    A.get('/bot-approval').then(function (d) {
+      if (!stillOn('bot-approval')) return;
+      var o = A.asObject(d);
+      var users = Array.isArray(o.users) ? o.users : [];
+      var pend = users.filter(function (u) { return u.status === 'pending'; });
+      var rest = users.filter(function (u) { return u.status !== 'pending'; });
+      function row(u, actions) {
+        return '<tr><td><strong>' + A.esc(u.name || '-') + '</strong><br><span class="muted">@' +
+          A.esc(u.username || '-') + ' · ID <span class="mono">' + A.esc(u.id) + '</span></span></td>' +
+          '<td>' + badge(u.status, u.status === 'approved' ? 'ok' : (u.status === 'pending' ? 'warn' : 'danger')) + '</td>' +
+          '<td>' + (actions ?
+            '<button class="btn" data-bot-approve="' + A.esc(u.id) + '">Approve</button> ' +
+            '<button class="btn btn-secondary" data-bot-reject="' + A.esc(u.id) + '">Reject</button>' : '') +
+          '</td></tr>';
+      }
+      var html = '<div class="card"><h2>Approval Bot Telegram Jivana</h2>' +
+        '<p class="muted">User baru yang /start ke bot pusat masuk daftar pending di sini. Approve/reject bisa dari halaman ini atau tombol di Telegram owner. Owner selalu approved.</p>';
+      html += '<h3>Pending (' + pend.length + ')</h3>';
+      html += pend.length ? '<table class="tbl"><tbody>' + pend.map(function (u) { return row(u, true); }).join('') + '</tbody></table>'
+                          : '<p>' + badge('Tidak ada pending', 'ok') + '</p>';
+      html += '<h3>User lain (' + rest.length + ')</h3>';
+      html += rest.length ? '<table class="tbl"><tbody>' + rest.map(function (u) { return row(u, u.status !== 'approved'); }).join('') + '</tbody></table>'
+                          : '<p class="muted">Belum ada user lain.</p>';
+      html += '</div>';
+      viewEl.innerHTML = html;
+      viewEl.querySelectorAll('[data-bot-approve]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          A.post('/bot-approval/approve', { id: parseInt(b.getAttribute('data-bot-approve'), 10) })
+            .then(function () { toast('User di-approve.', 'ok'); renderBotApproval(); })
+            .catch(function (e) { toast(e.message, 'err'); });
+        });
+      });
+      viewEl.querySelectorAll('[data-bot-reject]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          A.post('/bot-approval/reject', { id: parseInt(b.getAttribute('data-bot-reject'), 10) })
+            .then(function () { toast('User di-reject.', 'ok'); renderBotApproval(); })
+            .catch(function (e) { toast(e.message, 'err'); });
+        });
+      });
+    }).catch(function (err) { showError(err, viewEl); });
+  }
+
   /* ---------------- Router ---------------- */
   var RENDERERS = {
     'ringkasan': renderRingkasan, 'semua-mesin': renderSemuaMesin, 'live': renderLive, 'stats': renderStats,
@@ -1800,7 +1874,7 @@
     'acl': renderAcl, 'blacklist': renderBlacklist, 'blacklist-custom': renderBlacklistCustom,
     'whitelist': renderWhitelist, 'daftar-kustom': renderDaftarKustom, 'rtbh': renderRtbh, 'metrics': renderMetrics,
     'dnstest': renderDnsTest, 'logs': renderLogs, 'system': renderSystem,
-    'settings': renderSettings, 'telegram': renderTelegram
+    'settings': renderSettings, 'telegram': renderTelegram, 'bot-approval': renderBotApproval
   };
 
   function navigate(menuId) {
