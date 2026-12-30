@@ -226,6 +226,13 @@
         '<dt>Serial</dt><dd class="mono">' + A.esc(A.pick(sync, ['serial'], '—')) + '</dd>' +
         '</dl><p class="muted" style="margin-top:10px">Sync domain dari slave Kominfo dan sync RTBH dari hub Kominfo berjalan sebagai proses terpisah.</p></div>' +
         '</div>' +
+        '<div class="card"><h2>Slave Kominfo</h2><dl class="kv">' +
+        '<dt>Serial slave</dt><dd class="mono">' + A.esc(A.pick(A.asObject(o.kominfo_slave || {}), ['serial'], '—')) + '</dd>' +
+        '<dt>Jumlah record</dt><dd class="num">' + A.fmtNum(A.pick(A.asObject(o.kominfo_slave || {}), ['records'])) + '</dd>' +
+        '<dt>Slave merespons</dt><dd>' + (A.asObject(o.kominfo_slave || {}).slave_reachable === false ? '<span style="color:#c0392b;font-weight:700">TIDAK</span>' : 'Ya') + '</dd>' +
+        '<dt>Cek serial terakhir</dt><dd>' + A.esc(A.fmtWIB(A.pick(A.asObject(o.kominfo_slave || {}), ['serial_checked_at']))) + '</dd>' +
+        '<dt>Sync terakhir</dt><dd>' + A.esc(A.fmtWIB(A.pick(A.asObject(o.kominfo_slave || {}), ['last_sync_at']))) + ' (' + A.esc(A.pick(A.asObject(o.kominfo_slave || {}), ['last_sync_status'], '—')) + ')</dd>' +
+        '</dl></div>' +
         '<div class="card"><h2>Sesi BGP (RTBH)</h2><dl class="kv">' +
         '<dt>Status</dt><dd>' + bgpBadge(bgp) + '</dd>' +
         '<dt>AS lokal</dt><dd class="num">' + A.esc(A.pick(bgp, ['local_as', 'as'], '—')) + '</dd>' +

@@ -14,6 +14,11 @@ Kondisi yang diperiksa (lokal + peer via /api/v1/peer-status):
   (c) service apapun down: dashboard/dnsdist/unbound/bird/dnstap-collector.
   (d) peer offline (peer-status tak terjangkau) / sync peer gagal /
       serial peer tertinggal dari utama + last_sync peer basi >2 jam.
+  (f) slave Kominfo langsung: slave_reachable=false di sync-status;
+      serial slave (dig SOA mandiri) lebih baru dari terpasang >3 jam
+      (sync macet padahal slave punya daftar baru); jumlah record
+      turun > records_drop_pct (default 5%) antar serial (daftar
+      rusak/kepotong di sisi Kominfo).
   (e) guard domain kritis menahan sync/merge (state
       /var/lib/cegatan/guard-refusal.json, ditulis script sync/merge
       saat domain kritis seperti google.com masuk daftar tanpa
@@ -133,7 +138,8 @@ def _parse_bool(value, default=True):
 
 def _problem_category(key):
     """Kategori alert untuk sebuah kunci masalah (untuk on/off per jenis)."""
-    if key in ("sync_failed", "sync_not_running", "guard_refusal"):
+    if key in ("sync_failed", "sync_not_running", "guard_refusal") \
+            or key.startswith("slave_"):
         return "sync"
     if key == "serial_stale":
         return "serial"
@@ -154,7 +160,7 @@ def load_telegram_config(path):
     try:
         parser.read(path)
     except (configparser.Error, OSError):
-        return "", "", 2, {c: True for c in ALERT_CATEGORIES}
+        return "", "", 2, {c: True for c in ALERT_CATEGORIES}, 5.0
     token = (parser.get("telegram", "bot_token", fallback="") or "").strip()
     chat = (parser.get("telegram", "chat_id", fallback="") or "").strip()
     try:
@@ -162,11 +168,16 @@ def load_telegram_config(path):
                                fallback="2") or 2)
     except ValueError:
         stale = 2
+    try:
+        drop_pct = float(parser.get("telegram", "records_drop_pct",
+                                    fallback="5") or 5)
+    except ValueError:
+        drop_pct = 5.0
     alerts = {}
     for cat in ALERT_CATEGORIES:
         alerts[cat] = _parse_bool(
             parser.get("telegram", "alert_%s" % cat, fallback="1"), True)
-    return token, chat, max(stale, 1), alerts
+    return token, chat, max(stale, 1), alerts, max(drop_pct, 0.1)
 
 
 def send_telegram(token, chat_id, text, timeout=15):
@@ -363,6 +374,104 @@ def check_guard_refusal(guard_refusal_path):
         % (domains, script, since))}
 
 
+def _dig_soa_serial(slave_host, zone):
+    """Serial SOA zona di slave via dig mandiri. None bila gagal."""
+    if not slave_host or not zone:
+        return None
+    try:
+        p = subprocess.run(
+            ["dig", "+time=3", "+tries=1", "@" + slave_host, zone,
+             "SOA", "+short"],
+            capture_output=True, text=True, timeout=8)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    parts = (p.stdout or "").split()
+    # Format +short SOA: mname rname serial refresh retry expire minimum
+    if len(parts) >= 3:
+        try:
+            return int(parts[2])
+        except ValueError:
+            return None
+    return None
+
+
+def check_slave(sync_status_path, state, records_drop_pct=5.0,
+                ahead_hours=3):
+    """Monitor slave Kominfo: reachable, serial slave vs terpasang,
+    delta jumlah record antar serial. State melacak slave_records,
+    slave_records_serial, slave_ahead_since, slave_drop_serial."""
+    problems = {}
+    raw = _read_json(sync_status_path)
+    if raw is None:
+        return problems  # sync_status_missing sudah dilaporkan check_sync
+    if raw.get("slave_reachable") is False:
+        problems["slave_unreachable"] = (
+            "Slave Kominfo tidak terjangkau",
+            "sync terakhir menandai slave %s tidak menjawab — daftar "
+            "tidak bisa diperbarui sampai jalur pulih"
+            % (raw.get("slave_host") or "-"))
+    serial = raw.get("serial")
+    records = raw.get("records")
+    if isinstance(serial, int) and isinstance(records, int) and records > 0:
+        prev_serial = state.get("slave_records_serial")
+        prev_records = state.get("slave_records")
+        if prev_serial != serial:
+            if (isinstance(prev_records, int) and prev_records > 0
+                    and records < prev_records * (1 - records_drop_pct / 100.0)):
+                state["slave_drop_serial"] = serial
+                state["slave_drop_detail"] = (
+                    "record turun %d -> %d (%.1f%%) pada serial %s"
+                    % (prev_records, records,
+                       (prev_records - records) * 100.0 / prev_records,
+                       serial))
+            elif state.get("slave_drop_serial") not in (None, serial):
+                state["slave_drop_serial"] = None
+                state["slave_drop_detail"] = None
+            state["slave_records_serial"] = serial
+            state["slave_records"] = records
+        if state.get("slave_drop_serial") == serial:
+            problems["slave_records_drop"] = (
+                "Jumlah record Kominfo turun drastis",
+                str(state.get("slave_drop_detail") or
+                    "record %d pada serial %s" % (records, serial))
+                + " — periksa daftar di slave sebelum percaya penuh")
+    # Serial slave mandiri vs terpasang.
+    slave_serial = _dig_soa_serial(str(raw.get("slave_host") or ""),
+                                   str(raw.get("zone") or ""))
+    if slave_serial is None and raw.get("slave_host"):
+        # dig SOA tidak dijawab: hitung kegagalan beruntun (timer 5
+        # menit) supaya satu paket hilang tidak memicu alert.
+        fails = int(state.get("slave_dig_fails") or 0) + 1
+        state["slave_dig_fails"] = fails
+        if fails >= 3:
+            problems["slave_no_response"] = (
+                "Slave Kominfo tidak merespons dig",
+                "dig SOA @%s %s gagal %d kali beruntun (~%d menit) — "
+                "server slave / jalur ke sana bermasalah"
+                % (raw.get("slave_host"), raw.get("zone") or "-",
+                   fails, fails * 5))
+    else:
+        state["slave_dig_fails"] = 0
+    if slave_serial is not None and isinstance(serial, int):
+        if slave_serial > serial:
+            since = _parse_iso(state.get("slave_ahead_since"))
+            if since is None or state.get("slave_ahead_serial") != slave_serial:
+                state["slave_ahead_since"] = now_iso()
+                state["slave_ahead_serial"] = slave_serial
+                since = _parse_iso(state["slave_ahead_since"])
+            age = _age_seconds(since)
+            if age is not None and age > ahead_hours * 3600:
+                problems["slave_ahead"] = (
+                    "Serial slave lebih baru, sync macet",
+                    "slave serial %s > terpasang %s sejak %.1f jam — "
+                    "sync tidak memasang daftar baru (cek guard/log sync)"
+                    % (slave_serial, serial, age / 3600.0))
+        else:
+            state["slave_ahead_since"] = None
+            state["slave_ahead_serial"] = None
+    return problems
+
+
 def load_state(path):
     raw = _read_json(path)
     if raw is None:
@@ -404,7 +513,8 @@ def main(argv=None):
                              "dan tanpa mengubah state")
     args = parser.parse_args(argv)
 
-    token, chat_id, serial_stale_hours, alerts = load_telegram_config(
+    token, chat_id, serial_stale_hours, alerts, drop_pct = \
+        load_telegram_config(
         args.config)
     hostname = os.uname().nodename
 
@@ -434,6 +544,7 @@ def main(argv=None):
     local_serial = state.get("serial")
     problems.update(check_peers(args.peers_conf, local_serial))
     problems.update(check_guard_refusal(args.guard_refusal))
+    problems.update(check_slave(args.sync_status, state, drop_pct))
 
     # On/off per jenis alert: kategori yang dimatikan dikeluarkan dari
     # masalah baru MAUPUN dari masalah lama, supaya mematikan jenis alert

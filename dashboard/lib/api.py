@@ -1702,6 +1702,7 @@ class API:
             "last_sync": last_sync,
             "dnsdist_endpoint": dns.get("endpoint"),
             "guard": guard_status(self.config),
+            "kominfo_slave": read_sync_status(self.config),
         }, None
 
     def live(self, user):
