@@ -8,9 +8,9 @@
 (function (global) {
   'use strict';
 
-  var COLORS = ['#1e7a34', '#e08020', '#1d5fa8', '#a4ba65', '#5a6470', '#b3261e'];
-  var GRID = '#e8ebee';
-  var AXIS = '#5a6470';
+  var COLORS = ['#059669', '#ea580c', '#0284c7', '#7c3aed', '#e11d48', '#f59e0b'];
+  var GRID = 'rgba(110,180,140,0.30)';
+  var AXIS = '#4d6355';
 
   function setupCanvas(canvas, height) {
     var dpr = global.devicePixelRatio || 1;
@@ -157,8 +157,8 @@
         '<div style="display:flex;justify-content:space-between;gap:8px;font-size:13px">' +
         '<span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + label + '</span>' +
         '<span class="num" style="font-weight:700">' + v.toLocaleString('id-ID') + '</span></div>' +
-        '<div style="height:6px;background:#e8ebee;border-radius:3px;margin-top:3px">' +
-        '<div style="height:6px;width:' + pct + '%;background:#1e7a34;border-radius:3px"></div></div></div>';
+        '<div style="height:6px;background:#e6efe8;border-radius:3px;margin-top:3px">' +
+        '<div style="height:6px;width:' + pct + '%;background:#059669;border-radius:3px"></div></div></div>';
     }).join('');
     el.innerHTML = html;
   }

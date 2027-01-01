@@ -25,24 +25,24 @@
   function stillOn(menuId) { return currentMenu === menuId; }
 
   var MENUS = [
-    { id: 'ringkasan', label: 'Ringkasan', section: 'Monitor' },
-    { id: 'semua-mesin', label: 'Semua Mesin', section: 'Monitor' },
-    { id: 'live', label: 'Live Monitor', section: 'Monitor' },
-    { id: 'stats', label: 'Statistik DNS', section: 'Monitor' },
-    { id: 'query-log', label: 'Log Query', section: 'Monitor' },
-    { id: 'acl', label: 'Klien & ACL', section: 'Kelola' },
-    { id: 'blacklist', label: 'Blacklist', section: 'Kelola' },
-    { id: 'blacklist-custom', label: 'Blacklist Custom', section: 'Kelola' },
-    { id: 'whitelist', label: 'Whitelist', section: 'Kelola' },
-    { id: 'daftar-kustom', label: 'Daftar Kustom', section: 'Kelola' },
-    { id: 'rtbh', label: 'RTBH', section: 'Kelola' },
-    { id: 'metrics', label: 'Metrik & Prometheus', section: 'Sistem' },
-    { id: 'dnstest', label: 'Uji DNS', section: 'Sistem' },
-    { id: 'logs', label: 'Log & Audit', section: 'Sistem' },
-    { id: 'system', label: 'Sistem', section: 'Sistem' },
-    { id: 'settings', label: 'Pengaturan', section: 'Sistem' },
-    { id: 'telegram', label: 'Telegram', section: 'Sistem' },
-    { id: 'bot-approval', label: 'Approval Bot', section: 'Sistem' }
+    { id: 'ringkasan', dot: '#059669', label: 'Ringkasan', section: 'Monitor' },
+    { id: 'semua-mesin', dot: '#0284c7', label: 'Semua Mesin', section: 'Monitor' },
+    { id: 'live', dot: '#10b981', label: 'Live Monitor', section: 'Monitor' },
+    { id: 'stats', dot: '#7c3aed', label: 'Statistik DNS', section: 'Monitor' },
+    { id: 'query-log', dot: '#f59e0b', label: 'Log Query', section: 'Monitor' },
+    { id: 'acl', dot: '#0ea5e9', label: 'Klien & ACL', section: 'Kelola' },
+    { id: 'blacklist', dot: '#f43f5e', label: 'Blacklist', section: 'Kelola' },
+    { id: 'blacklist-custom', dot: '#fb7185', label: 'Blacklist Custom', section: 'Kelola' },
+    { id: 'whitelist', dot: '#10b981', label: 'Whitelist', section: 'Kelola' },
+    { id: 'daftar-kustom', dot: '#8b5cf6', label: 'Daftar Kustom', section: 'Kelola' },
+    { id: 'rtbh', dot: '#ea580c', label: 'RTBH', section: 'Kelola' },
+    { id: 'metrics', dot: '#ea580c', label: 'Metrik & Prometheus', section: 'Sistem' },
+    { id: 'dnstest', dot: '#06b6d4', label: 'Uji DNS', section: 'Sistem' },
+    { id: 'logs', dot: '#64748b', label: 'Log & Audit', section: 'Sistem' },
+    { id: 'system', dot: '#334155', label: 'Sistem', section: 'Sistem' },
+    { id: 'settings', dot: '#475569', label: 'Pengaturan', section: 'Sistem' },
+    { id: 'telegram', dot: '#229ed9', label: 'Telegram', section: 'Sistem' },
+    { id: 'bot-approval', dot: '#d97706', label: 'Approval Bot', section: 'Sistem' }
   ];
 
   /* ---------------- Util tampilan ---------------- */
@@ -107,6 +107,11 @@
     return (s.length && s[0].name) ? s[0].name : '';
   }
   function boolBadge(v, ya, tidak) { return v ? badge(ya || 'Aktif', 'ok') : badge(tidak || 'Nonaktif', 'grey'); }
+
+  // Ikon inline bertema DNS (shield/radar/node), tanpa dependensi eksternal.
+  var ICON_SHIELD = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v5c0 4.5-3 8.5-7 10-4-1.5-7-5.5-7-10V6l7-3z"/><path d="M9 12l2 2 4-4"/></svg>';
+  var ICON_RADAR = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1" fill="currentColor"/><path d="M12 12L19 5"/></svg>';
+  var ICON_NODE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M12 7.5L6 16.5M12 7.5l6 9M7.5 19h9"/></svg>';
 
   function emptyRow(cols, text) {
     return '<tr><td colspan="' + cols + '" class="empty">' + A.esc(text || 'Belum ada data.') + '</td></tr>';
@@ -195,24 +200,64 @@
           if (c.exposed) msgs.push('Domain kritis ' + A.esc(c.domain) +
             ' ADA di CDB dan TIDAK ter-cover whitelist — layanan ini ikut terblokir. Tambahkan ke Whitelist.');
         });
-        guardHtml = '<div class="card" style="border:2px solid #c0392b;margin-bottom:16px">' +
-          '<h2 style="color:#c0392b">Peringatan Guard Domain Kritis</h2>' +
+        guardHtml = '<div class="card incident sev-rose">' +
+          '<h2><span class="incident-icon">' + ICON_SHIELD + '</span>Peringatan Guard Domain Kritis</h2>' +
           msgs.map(function (m) { return '<p>' + m + '</p>'; }).join('') + '</div>';
       } else if (Array.isArray(guard.critical) && guard.critical.length) {
-        guardHtml = '<div class="card" style="margin-bottom:16px"><h2>Guard Domain Kritis</h2>' +
+        guardHtml = '<div class="card incident sev-mint"><h2><span class="incident-icon">' + ICON_SHIELD + '</span>Guard Domain Kritis</h2>' +
           '<p class="muted">' + guard.critical.map(function (c) {
             return A.esc(c.domain) + ': ' + (c.in_cdb
               ? (c.whitelist_covered ? 'di CDB, ter-cover whitelist (aman)' : 'di CDB, TANPA whitelist')
               : 'tidak di CDB');
           }).join(' · ') + '</p></div>';
       }
-      viewEl.innerHTML = guardHtml +
+      // Kartu insiden dari data nyata: layanan mati / slave tidak merespons.
+      var incidents = [];
+      [['dnsdist', svc.dnsdist], ['Unbound', svc.unbound]].forEach(function (pair) {
+        var v = pair[1];
+        if (v && typeof v === 'object') v = (v.status !== undefined ? v.status : v.state);
+        if (v === false || v === 'down' || v === 'inactive' || v === 'failed' || v === 'stopped') {
+          incidents.push({ sev: 'sev-rose', icon: ICON_RADAR, title: pair[0] + ' tidak aktif',
+            body: 'Layanan ' + pair[0] + ' terdeteksi mati. Periksa halaman Sistem / log layanan.' });
+        }
+      });
+      if (A.asObject(o.kominfo_slave || {}).slave_reachable === false) {
+        incidents.push({ sev: 'sev-amber', icon: ICON_NODE, title: 'Slave Kominfo tidak merespons',
+          body: 'Cek serial terakhir gagal menjangkau slave. Daftar blokir lama tetap dipakai.' });
+      }
+      var incidentHtml = '';
+      if (guard.alert || incidents.length) {
+        incidentHtml = '<div class="eyebrow urgent">Perlu ditindak sekarang</div>' +
+          incidents.map(function (i) {
+            return '<div class="card incident ' + i.sev + '"><h2><span class="incident-icon">' + i.icon +
+              '</span>' + A.esc(i.title) + '</h2><p class="muted">' + A.esc(i.body) + '</p></div>';
+          }).join('');
+      } else {
+        incidentHtml = '<div class="card incident sev-mint"><h2><span class="incident-icon">' + ICON_SHIELD +
+          '</span>Tidak ada insiden terdeteksi</h2><p class="muted">Guard domain kritis tidak memberi peringatan dan slave Kominfo merespons pada cek terakhir.</p></div>';
+      }
+      // Aliran query: proporsi lolos vs terblokir dari total nyata.
+      var totalQ = Number(A.pick(o, ['total_queries', 'total_query'], 0)) || 0;
+      var blockedQ = Number(A.pick(o, ['blocked', 'total_blocked'], 0)) || 0;
+      var flowHtml = '';
+      if (totalQ > 0) {
+        var blkPct = Math.min(100, Math.max(0, blockedQ / totalQ * 100));
+        flowHtml = '<div class="card" style="margin-top:16px"><h2>Aliran Query</h2>' +
+          '<p class="card-sub">Proporsi query lolos vs terblokir (sejak layanan jalan)</p>' +
+          '<div class="flow-bar"><div class="flow-allowed" style="width:' + (100 - blkPct).toFixed(2) + '%"></div>' +
+          '<div class="flow-blocked" style="width:' + blkPct.toFixed(2) + '%"></div></div>' +
+          '<div class="flow-legend"><span><span class="flow-dot" style="background:#059669"></span>Lolos <b class="num">' +
+          A.fmtNum(Math.max(0, totalQ - blockedQ)) + '</b> (' + A.fmtPct(100 - blkPct) + ')</span>' +
+          '<span><span class="flow-dot" style="background:#ea580c"></span>Terblokir <b class="num">' +
+          A.fmtNum(blockedQ) + '</b> (' + A.fmtPct(blkPct) + ')</span></div></div>';
+      }
+      viewEl.innerHTML = incidentHtml + guardHtml +
         '<div class="grid grid-4">' +
-        statCard('QPS saat ini', A.fmtQps(qps), 'query per detik') +
-        statCard('Rasio blokir', A.fmtPct(blocked), 'dari total query') +
-        statCard('Total query', A.fmtNum(A.pick(o, ['total_queries', 'total_query'])), 'sejak layanan jalan') +
-        statCard('Terblokir', A.fmtNum(A.pick(o, ['blocked', 'total_blocked'])), 'query diblokir') +
-        '</div>' +
+        statCard('QPS saat ini', A.fmtQps(qps), 'query per detik', '#059669') +
+        statCard('Rasio blokir', A.fmtPct(blocked), 'dari total query', '#ea580c') +
+        statCard('Total query', A.fmtNum(A.pick(o, ['total_queries', 'total_query'])), 'sejak layanan jalan', '#0284c7') +
+        statCard('Terblokir', A.fmtNum(A.pick(o, ['blocked', 'total_blocked'])), 'query diblokir', '#e11d48') +
+        '</div>' + flowHtml +
         '<div class="grid grid-2" style="margin-top:16px">' +
         '<div class="card"><h2>Status layanan</h2><div class="table-wrap"><table class="tbl"><tbody>' +
         svcRow('dnsdist', svc.dnsdist) + svcRow('Unbound', svc.unbound) +
@@ -229,7 +274,7 @@
         '<div class="card"><h2>Slave Kominfo</h2><dl class="kv">' +
         '<dt>Serial slave</dt><dd class="mono">' + A.esc(A.pick(A.asObject(o.kominfo_slave || {}), ['serial'], '—')) + '</dd>' +
         '<dt>Jumlah record</dt><dd class="num">' + A.fmtNum(A.pick(A.asObject(o.kominfo_slave || {}), ['records'])) + '</dd>' +
-        '<dt>Slave merespons</dt><dd>' + (A.asObject(o.kominfo_slave || {}).slave_reachable === false ? '<span style="color:#c0392b;font-weight:700">TIDAK</span>' : 'Ya') + '</dd>' +
+        '<dt>Slave merespons</dt><dd>' + (A.asObject(o.kominfo_slave || {}).slave_reachable === false ? '<span class="badge badge-danger">TIDAK</span>' : 'Ya') + '</dd>' +
         '<dt>Cek serial terakhir</dt><dd>' + A.esc(A.fmtWIB(A.pick(A.asObject(o.kominfo_slave || {}), ['serial_checked_at']))) + '</dd>' +
         '<dt>Sync terakhir</dt><dd>' + A.esc(A.fmtWIB(A.pick(A.asObject(o.kominfo_slave || {}), ['last_sync_at']))) + ' (' + A.esc(A.pick(A.asObject(o.kominfo_slave || {}), ['last_sync_status'], '—')) + ')</dd>' +
         '</dl></div>' +
@@ -288,10 +333,11 @@
       }
     }).catch(function (err) { showError(err, viewEl); });
   }
-  function statCard(label, big, sub) {
-    return '<div class="card stat-card"><div class="stat-label">' + A.esc(label) + '</div>' +
+  function statCard(label, big, sub, accent) {
+    return '<div class="card stat-card" style="--accent:' + (accent || '#059669') + '">' +
+      '<div class="stat-label">' + A.esc(label) + '</div>' +
       '<div class="stat-big num">' + A.esc(big) + '</div>' +
-      '<div class="stat-label">' + A.esc(sub || '') + '</div></div>';
+      '<div class="stat-sub">' + A.esc(sub || '') + '</div></div>';
   }
 
   /* ---------------- 2. Live Monitor ---------------- */
@@ -357,9 +403,9 @@
       var blokir = pts.map(function (p) { return Number(p.blokir) || 0; });
       var cv = document.getElementById('chart-qps');
       if (cv) C.line(cv, [
-        { label: 'Masuk', color: '#1e7a34', data: masuk },
-        { label: 'Diteruskan', color: '#1d5fa8', data: terus },
-        { label: 'Terblokir', color: '#e08020', data: blokir }
+        { label: 'Masuk', color: '#059669', data: masuk },
+        { label: 'Diteruskan', color: '#0284c7', data: terus },
+        { label: 'Terblokir', color: '#ea580c', data: blokir }
       ], labels);
       var st = document.getElementById('qps-range-stats');
       if (st) {
@@ -1847,7 +1893,7 @@
             '<button class="btn btn-secondary" data-bot-reject="' + A.esc(u.id) + '">Reject</button>' : '') +
           '</td></tr>';
       }
-      var html = '<div class="card"><h2>Approval Bot Telegram Jivana</h2>' +
+      var html = '<div class="card"><h2>Approval Bot Telegram</h2>' +
         '<p class="muted">User baru yang /start ke bot pusat masuk daftar pending di sini. Approve/reject bisa dari halaman ini atau tombol di Telegram owner. Owner selalu approved.</p>';
       html += '<h3>Pending (' + pend.length + ')</h3>';
       html += pend.length ? '<table class="tbl"><tbody>' + pend.map(function (u) { return row(u, true); }).join('') + '</tbody></table>'
@@ -1905,7 +1951,7 @@
         html += '<div class="nav-section">' + A.esc(m.section) + '</div>';
         lastSection = m.section;
       }
-      html += '<button data-menu="' + m.id + '">' + A.esc(m.label) + '</button>';
+      html += '<button data-menu="' + m.id + '"><span class="nav-dot" style="--dot:' + m.dot + '"></span>' + A.esc(m.label) + '</button>';
     });
     nav.innerHTML = html;
     nav.querySelectorAll('button[data-menu]').forEach(function (b) {
